@@ -2,7 +2,7 @@ function init(self)
 	local url = "https://defold.com/"
 	local method = "GET"
 
-	okhttp.request(url, method, function(self, response)
+	http2.request(url, method, function(self, response)
 		pprint(response)
 	end)
 end

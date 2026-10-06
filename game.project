@@ -9,9 +9,9 @@ width = 960
 height = 640
 
 [project]
-title = defold-okhttp
+title = defold-http2
 developer = maningame
 publisher = maningame
 
 [library]
-include_dirs = extension-okhttp
+include_dirs = extension-http2

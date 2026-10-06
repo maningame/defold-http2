@@ -1,29 +1,29 @@
 #if defined(DM_PLATFORM_ANDROID)
 
-#define LIB_NAME "OkHttp"
-#define MODULE_NAME "okhttp"
+#define LIB_NAME "Http2"
+#define MODULE_NAME "http2"
 
 #include <dmsdk/sdk.h>
 #include <dmsdk/dlib/android.h>
 
-#include "okhttp_private.h"
+#include "http2_private.h"
 
-struct OkHttp
+struct Http2
 {
-    OkHttp()
-    : m_OkHttp(0)
+    Http2()
+    : m_Http2(0)
     , m_HttpRequest(0)
     {
     }
 
-    jobject m_OkHttp;
+    jobject m_Http2;
 
     jmethodID m_HttpRequest;
 
-    OkHttpCommandQueue m_CommandQueue;
+    Http2CommandQueue m_CommandQueue;
 };
 
-static OkHttp g_OkHttp;
+static Http2 g_Http2;
 
 // Returns true if a java exception was pending. It is always cleared: any
 // following jni call with a pending exception aborts the process
@@ -104,7 +104,7 @@ static char* CopyJavaString(JNIEnv* env, jstring str)
     return result;
 }
 
-static void FreeCommandData(OkHttpCommand* cmd)
+static void FreeCommandData(Http2Command* cmd)
 {
     if (cmd->m_Data) {
         free(cmd->m_Data);
@@ -139,21 +139,21 @@ static void DeleteRequestRefs(JNIEnv* env, jstring jurl, jstring jmethod, jobjec
 // the lua side gets its callback instead of waiting for a result that never comes
 static void PushErrorResult(uint64_t request_id, const char* url, const char* error)
 {
-    OkHttpCommand cmd;
+    Http2Command cmd;
 
-    cmd.m_Command = OKHTTP_REQUEST_RESULT;
+    cmd.m_Command = HTTP2_REQUEST_RESULT;
     cmd.m_Url = strdup(url);
     cmd.m_Headers = strdup("");
     cmd.m_Response = strdup("");
     cmd.m_Error = strdup(error);
 
-    if (!OkHttp_Queue_PushResult(&g_OkHttp.m_CommandQueue, request_id, &cmd))
+    if (!Http2_Queue_PushResult(&g_Http2.m_CommandQueue, request_id, &cmd))
     {
         FreeCommandData(&cmd);
     }
 }
 
-static int OkHttp_Request(lua_State* L)
+static int Http2_Request(lua_State* L)
 {
     DM_LUA_STACK_CHECK(L, 0);
 
@@ -179,9 +179,9 @@ static int OkHttp_Request(lua_State* L)
         return luaL_error(L, "Expected function for callback, got %s", luaL_typename(L, 3));
     }
 
-    if (g_OkHttp.m_OkHttp == 0)
+    if (g_Http2.m_Http2 == 0)
     {
-        return luaL_error(L, "The okhttp extension is not initialized");
+        return luaL_error(L, "The http2 extension is not initialized");
     }
 
     dmAndroid::ThreadAttacher threadAttacher;
@@ -219,20 +219,20 @@ static int OkHttp_Request(lua_State* L)
     // Callback. The queue owns it and java only gets an id, so a duplicated or a
     // late result can never reach a freed callback
     dmScript::LuaCallbackInfo* callback = dmScript::CreateCallback(L, 3);
-    uint64_t request_id = OkHttp_Queue_AddRequest(&g_OkHttp.m_CommandQueue, callback);
+    uint64_t request_id = Http2_Queue_AddRequest(&g_Http2.m_CommandQueue, callback);
 
     if (request_id == 0)
     {
         dmScript::DestroyCallback(callback);
         DeleteRequestRefs(env, jurl, jmethod, jheaders, jbody);
 
-        dmLogWarning("The okhttp queue is closed, the request was not sent: %s", url);
+        dmLogWarning("The http2 queue is closed, the request was not sent: %s", url);
 
         return 0;
     }
 
     // Call native request
-    env->CallVoidMethod(g_OkHttp.m_OkHttp, g_OkHttp.m_HttpRequest, jurl, jmethod, jheaders, jbody, (jlong)request_id);
+    env->CallVoidMethod(g_Http2.m_Http2, g_Http2.m_HttpRequest, jurl, jmethod, jheaders, jbody, (jlong)request_id);
 
     if (CheckJavaException(env))
     {
@@ -249,11 +249,11 @@ static int OkHttp_Request(lua_State* L)
 extern "C" {
 #endif
 
-JNIEXPORT void JNICALL Java_com_defold_okhttp_OkHttp_RequestCallback(JNIEnv* env, jclass, jstring url, jstring headers, jstring body, jint code, jstring error, jlong requestId)
+JNIEXPORT void JNICALL Java_com_maningame_http2_Http2_RequestCallback(JNIEnv* env, jclass, jstring url, jstring headers, jstring body, jint code, jstring error, jlong requestId)
 {
-    OkHttpCommand cmd;
+    Http2Command cmd;
 
-    cmd.m_Command = OKHTTP_REQUEST_RESULT;
+    cmd.m_Command = HTTP2_REQUEST_RESULT;
     cmd.m_ResponseCode = code;
     cmd.m_Url = CopyJavaString(env, url);
     cmd.m_Headers = CopyJavaString(env, headers);
@@ -263,7 +263,7 @@ JNIEXPORT void JNICALL Java_com_defold_okhttp_OkHttp_RequestCallback(JNIEnv* env
     // The queue resolves the id into the stored callback. An unknown id means the
     // result was already delivered, or the lua state that owned the callback is
     // gone (sys.reboot, shutdown), so the result is dropped
-    if (!OkHttp_Queue_PushResult(&g_OkHttp.m_CommandQueue, (uint64_t)requestId, &cmd))
+    if (!Http2_Queue_PushResult(&g_Http2.m_CommandQueue, (uint64_t)requestId, &cmd))
     {
         dmLogWarning("Dropped a result of an unknown request: %s", SafeString(cmd.m_Url));
         FreeCommandData(&cmd);
@@ -274,7 +274,7 @@ JNIEXPORT void JNICALL Java_com_defold_okhttp_OkHttp_RequestCallback(JNIEnv* env
 }
 #endif
 
-static void HandleRequestResult(const OkHttpCommand* cmd)
+static void HandleRequestResult(const Http2Command* cmd)
 {
     if (cmd->m_Callback == 0)
     {
@@ -339,7 +339,7 @@ static void HandleRequestResult(const OkHttpCommand* cmd)
 
 static const luaL_reg Module_methods[] =
 {
-    {"request", OkHttp_Request},
+    {"request", Http2_Request},
     {0, 0}
 };
 
@@ -353,11 +353,11 @@ static void LuaInit(lua_State* L)
     assert(top == lua_gettop(L));
 }
 
-static void OkHttp_OnCommand(OkHttpCommand* cmd, void*)
+static void Http2_OnCommand(Http2Command* cmd, void*)
 {
     switch (cmd->m_Command)
     {
-    case OKHTTP_REQUEST_RESULT:
+    case HTTP2_REQUEST_RESULT:
         HandleRequestResult(cmd);
         break;
 
@@ -369,7 +369,7 @@ static void OkHttp_OnCommand(OkHttpCommand* cmd, void*)
 }
 
 // Used while the lua state is still alive (extension finalize)
-static void OkHttp_OnDiscard(OkHttpCommand* cmd, void*)
+static void Http2_OnDiscard(Http2Command* cmd, void*)
 {
     if (cmd->m_Callback)
     {
@@ -382,12 +382,12 @@ static void OkHttp_OnDiscard(OkHttpCommand* cmd, void*)
 // Used when the owning lua state is already gone (extension initialize after a
 // previous instance died): the callback cannot be unregistered anymore, only the
 // payload is released
-static void OkHttp_OnDiscardStale(OkHttpCommand* cmd, void*)
+static void Http2_OnDiscardStale(Http2Command* cmd, void*)
 {
     FreeCommandData(cmd);
 }
 
-static dmExtension::Result AppInitializeOkHttpExt(dmExtension::AppParams* params)
+static dmExtension::Result AppInitializeHttp2Ext(dmExtension::AppParams* params)
 {
     return dmExtension::RESULT_OK;
 }
@@ -396,33 +396,33 @@ static dmExtension::Result AppInitializeOkHttpExt(dmExtension::AppParams* params
 // the process on the next jni call
 static bool InitializeJava(dmExtension::Params* params, JNIEnv* env)
 {
-    jclass okhttp_class = dmAndroid::LoadClass(env, "com.defold.okhttp.OkHttp");
+    jclass http2_class = dmAndroid::LoadClass(env, "com.maningame.http2.Http2");
 
-    if (CheckJavaException(env) || okhttp_class == 0)
+    if (CheckJavaException(env) || http2_class == 0)
     {
-        dmLogError("Failed to load the com.defold.okhttp.OkHttp class");
+        dmLogError("Failed to load the com.maningame.http2.Http2 class");
 
         return false;
     }
 
-    jmethodID http_request = env->GetMethodID(okhttp_class, "HttpRequest", "(Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/lang/String;J)V");
-    jmethodID jni_constructor = env->GetMethodID(okhttp_class, "<init>", "(JJIJZ)V");
+    jmethodID http_request = env->GetMethodID(http2_class, "HttpRequest", "(Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/lang/String;J)V");
+    jmethodID jni_constructor = env->GetMethodID(http2_class, "<init>", "(JJIJZ)V");
 
     if (CheckJavaException(env) || http_request == 0 || jni_constructor == 0)
     {
-        dmLogError("Failed to find the com.defold.okhttp.OkHttp methods");
-        env->DeleteLocalRef(okhttp_class);
+        dmLogError("Failed to find the com.maningame.http2.Http2 methods");
+        env->DeleteLocalRef(http2_class);
 
         return false;
     }
 
-    jint maxIdleConnections = dmConfigFile::GetInt(params->m_ConfigFile, "okhttp.max_idle_connections", 5);
-    jlong keepAliveDuration = dmConfigFile::GetInt(params->m_ConfigFile, "okhttp.keep_alive_duration", 5);
-    jlong connectTimeout = dmConfigFile::GetInt(params->m_ConfigFile, "okhttp.connect_timeout", 10);
-    jlong readTimeout = dmConfigFile::GetInt(params->m_ConfigFile, "okhttp.read_timeout", 10);
-    jboolean isLog = dmConfigFile::GetInt(params->m_ConfigFile, "okhttp.log", 1) == 1;
+    jint maxIdleConnections = dmConfigFile::GetInt(params->m_ConfigFile, "http2.max_idle_connections", 5);
+    jlong keepAliveDuration = dmConfigFile::GetInt(params->m_ConfigFile, "http2.keep_alive_duration", 5);
+    jlong connectTimeout = dmConfigFile::GetInt(params->m_ConfigFile, "http2.connect_timeout", 10);
+    jlong readTimeout = dmConfigFile::GetInt(params->m_ConfigFile, "http2.read_timeout", 10);
+    jboolean isLog = dmConfigFile::GetInt(params->m_ConfigFile, "http2.log", 1) == 1;
 
-    jobject okhttp = env->NewObject(okhttp_class, jni_constructor,
+    jobject http2 = env->NewObject(http2_class, jni_constructor,
         readTimeout,
         connectTimeout,
         maxIdleConnections,
@@ -430,34 +430,34 @@ static bool InitializeJava(dmExtension::Params* params, JNIEnv* env)
         isLog
     );
 
-    bool is_failed = CheckJavaException(env) || okhttp == 0;
+    bool is_failed = CheckJavaException(env) || http2 == 0;
 
-    env->DeleteLocalRef(okhttp_class);
+    env->DeleteLocalRef(http2_class);
 
     if (is_failed)
     {
-        dmLogError("Failed to create the com.defold.okhttp.OkHttp instance");
+        dmLogError("Failed to create the com.maningame.http2.Http2 instance");
 
         return false;
     }
 
-    g_OkHttp.m_HttpRequest = http_request;
-    g_OkHttp.m_OkHttp = env->NewGlobalRef(okhttp);
+    g_Http2.m_HttpRequest = http_request;
+    g_Http2.m_Http2 = env->NewGlobalRef(http2);
 
-    env->DeleteLocalRef(okhttp);
+    env->DeleteLocalRef(http2);
 
-    return g_OkHttp.m_OkHttp != 0;
+    return g_Http2.m_Http2 != 0;
 }
 
-static dmExtension::Result InitializeOkHttpExt(dmExtension::Params* params)
+static dmExtension::Result InitializeHttp2Ext(dmExtension::Params* params)
 {
     // The queue lives for the whole process, so anything left over from a previous
     // lua state (sys.reboot, engine restart) is dropped before it can be flushed
     // into the new one
-    OkHttp_Queue_Destroy(&g_OkHttp.m_CommandQueue, OkHttp_OnDiscardStale, 0);
-    OkHttp_Queue_Create(&g_OkHttp.m_CommandQueue);
+    Http2_Queue_Destroy(&g_Http2.m_CommandQueue, Http2_OnDiscardStale, 0);
+    Http2_Queue_Create(&g_Http2.m_CommandQueue);
 
-    // Registered even when the java side is unavailable: okhttp.request then raises
+    // Registered even when the java side is unavailable: http2.request then raises
     // a proper lua error instead of indexing a nil global
     LuaInit(params->m_L);
 
@@ -466,8 +466,8 @@ static dmExtension::Result InitializeOkHttpExt(dmExtension::Params* params)
 
     if (!InitializeJava(params, env))
     {
-        g_OkHttp.m_OkHttp = NULL;
-        g_OkHttp.m_HttpRequest = NULL;
+        g_Http2.m_Http2 = NULL;
+        g_Http2.m_HttpRequest = NULL;
 
         dmLogError("The %s extension is registered but not available", MODULE_NAME);
 
@@ -479,37 +479,37 @@ static dmExtension::Result InitializeOkHttpExt(dmExtension::Params* params)
     return dmExtension::RESULT_OK;
 }
 
-static dmExtension::Result AppFinalizeOkHttpExt(dmExtension::AppParams* params)
+static dmExtension::Result AppFinalizeHttp2Ext(dmExtension::AppParams* params)
 {
     return dmExtension::RESULT_OK;
 }
 
-static dmExtension::Result FinalizeOkHttpExt(dmExtension::Params* params)
+static dmExtension::Result FinalizeHttp2Ext(dmExtension::Params* params)
 {
     // Closes the queue and releases every callback that will never be delivered,
     // while the lua state they belong to is still alive
-    OkHttp_Queue_Destroy(&g_OkHttp.m_CommandQueue, OkHttp_OnDiscard, 0);
+    Http2_Queue_Destroy(&g_Http2.m_CommandQueue, Http2_OnDiscard, 0);
 
     dmAndroid::ThreadAttacher threadAttacher;
     JNIEnv* env = threadAttacher.GetEnv();
 
-    if (g_OkHttp.m_OkHttp)
+    if (g_Http2.m_Http2)
     {
-        env->DeleteGlobalRef(g_OkHttp.m_OkHttp);
+        env->DeleteGlobalRef(g_Http2.m_Http2);
     }
 
-    g_OkHttp.m_OkHttp = NULL;
-    g_OkHttp.m_HttpRequest = NULL;
+    g_Http2.m_Http2 = NULL;
+    g_Http2.m_HttpRequest = NULL;
 
     return dmExtension::RESULT_OK;
 }
 
-static dmExtension::Result OnUpdateOkHttpExt(dmExtension::Params* params)
+static dmExtension::Result OnUpdateHttp2Ext(dmExtension::Params* params)
 {
-    OkHttp_Queue_Flush(&g_OkHttp.m_CommandQueue, OkHttp_OnCommand, 0);
+    Http2_Queue_Flush(&g_Http2.m_CommandQueue, Http2_OnCommand, 0);
     return dmExtension::RESULT_OK;
 }
 
-DM_DECLARE_EXTENSION(OkHttpExt, LIB_NAME, AppInitializeOkHttpExt, AppFinalizeOkHttpExt, InitializeOkHttpExt, OnUpdateOkHttpExt, NULL, FinalizeOkHttpExt)
+DM_DECLARE_EXTENSION(Http2Ext, LIB_NAME, AppInitializeHttp2Ext, AppFinalizeHttp2Ext, InitializeHttp2Ext, OnUpdateHttp2Ext, NULL, FinalizeHttp2Ext)
 
 #endif //DM_PLATFORM_ANDROID

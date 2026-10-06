@@ -1,4 +1,4 @@
-package com.defold.okhttp;
+package com.maningame.http2;
 
 import android.util.Log;
 
@@ -22,8 +22,8 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-class OkHttp {
-    public static final String TAG = "extension_okhttp";
+class Http2 {
+    public static final String TAG = "extension_http2";
 
     // Передаём данные обратно в Дефолд
     public static native void RequestCallback(String url, String headers, String body, int code, String error, long requestId);
@@ -117,11 +117,11 @@ class OkHttp {
         });
     }
 
-    public OkHttp(long readTimeout,
-                  long connectTimeout,
-                  int maxIdleConnections,
-                  long keepAliveDuration,
-                  boolean isLog) {
+    public Http2(long readTimeout,
+                 long connectTimeout,
+                 int maxIdleConnections,
+                 long keepAliveDuration,
+                 boolean isLog) {
 
         OkHttpClient.Builder builder = new OkHttpClient.Builder()
             // Arrays.asList, а не List.of: java.util.List.of есть только с API 30

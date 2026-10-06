@@ -2,11 +2,11 @@
 
 #include <dmsdk/sdk.h>
 
-#include "okhttp_private.h"
+#include "http2_private.h"
 
 static const uint32_t QUEUE_CAPACITY_STEP = 8;
 
-static int32_t FindRequest(OkHttpCommandQueue* queue, uint64_t id)
+static int32_t FindRequest(Http2CommandQueue* queue, uint64_t id)
 {
     for(uint32_t i = 0; i != queue->m_Requests.Size(); ++i)
     {
@@ -20,7 +20,7 @@ static int32_t FindRequest(OkHttpCommandQueue* queue, uint64_t id)
 }
 
 // Expects queue->m_Mutex to be held
-static dmScript::LuaCallbackInfo* TakeRequest(OkHttpCommandQueue* queue, uint64_t id)
+static dmScript::LuaCallbackInfo* TakeRequest(Http2CommandQueue* queue, uint64_t id)
 {
     int32_t index = FindRequest(queue, id);
 
@@ -35,7 +35,7 @@ static dmScript::LuaCallbackInfo* TakeRequest(OkHttpCommandQueue* queue, uint64_
     return callback;
 }
 
-void OkHttp_Queue_Create(OkHttpCommandQueue* queue)
+void Http2_Queue_Create(Http2CommandQueue* queue)
 {
     if (queue->m_Mutex == 0)
     {
@@ -52,7 +52,7 @@ void OkHttp_Queue_Create(OkHttpCommandQueue* queue)
     // state must never become resolvable again
 }
 
-void OkHttp_Queue_Destroy(OkHttpCommandQueue* queue, OkHttpCommandFn fn, void* ctx)
+void Http2_Queue_Destroy(Http2CommandQueue* queue, Http2CommandFn fn, void* ctx)
 {
     assert(fn != 0);
 
@@ -61,8 +61,8 @@ void OkHttp_Queue_Destroy(OkHttpCommandQueue* queue, OkHttpCommandFn fn, void* c
         return;
     }
 
-    dmArray<OkHttpCommand> commands;
-    dmArray<OkHttpRequest> requests;
+    dmArray<Http2Command> commands;
+    dmArray<Http2Request> requests;
     {
         DM_MUTEX_SCOPED_LOCK(queue->m_Mutex);
         queue->m_IsOpen = false;
@@ -77,15 +77,15 @@ void OkHttp_Queue_Destroy(OkHttpCommandQueue* queue, OkHttpCommandFn fn, void* c
 
     for(uint32_t i = 0; i != requests.Size(); ++i)
     {
-        OkHttpCommand cmd;
-        cmd.m_Command = OKHTTP_REQUEST_RESULT;
+        Http2Command cmd;
+        cmd.m_Command = HTTP2_REQUEST_RESULT;
         cmd.m_Callback = requests[i].m_Callback;
 
         fn(&cmd, ctx);
     }
 }
 
-uint64_t OkHttp_Queue_AddRequest(OkHttpCommandQueue* queue, dmScript::LuaCallbackInfo* callback)
+uint64_t Http2_Queue_AddRequest(Http2CommandQueue* queue, dmScript::LuaCallbackInfo* callback)
 {
     if (queue->m_Mutex == 0)
     {
@@ -99,7 +99,7 @@ uint64_t OkHttp_Queue_AddRequest(OkHttpCommandQueue* queue, dmScript::LuaCallbac
         return 0;
     }
 
-    OkHttpRequest request;
+    Http2Request request;
     request.m_Id = ++queue->m_NextRequestId;
     request.m_Callback = callback;
 
@@ -112,7 +112,7 @@ uint64_t OkHttp_Queue_AddRequest(OkHttpCommandQueue* queue, dmScript::LuaCallbac
     return request.m_Id;
 }
 
-dmScript::LuaCallbackInfo* OkHttp_Queue_TakeRequest(OkHttpCommandQueue* queue, uint64_t id)
+dmScript::LuaCallbackInfo* Http2_Queue_TakeRequest(Http2CommandQueue* queue, uint64_t id)
 {
     if (queue->m_Mutex == 0)
     {
@@ -124,7 +124,7 @@ dmScript::LuaCallbackInfo* OkHttp_Queue_TakeRequest(OkHttpCommandQueue* queue, u
     return TakeRequest(queue, id);
 }
 
-bool OkHttp_Queue_PushResult(OkHttpCommandQueue* queue, uint64_t id, OkHttpCommand* cmd)
+bool Http2_Queue_PushResult(Http2CommandQueue* queue, uint64_t id, Http2Command* cmd)
 {
     if (queue->m_Mutex == 0)
     {
@@ -158,7 +158,7 @@ bool OkHttp_Queue_PushResult(OkHttpCommandQueue* queue, uint64_t id, OkHttpComma
     return true;
 }
 
-void OkHttp_Queue_Flush(OkHttpCommandQueue* queue, OkHttpCommandFn fn, void* ctx)
+void Http2_Queue_Flush(Http2CommandQueue* queue, Http2CommandFn fn, void* ctx)
 {
     assert(fn != 0);
 
@@ -167,7 +167,7 @@ void OkHttp_Queue_Flush(OkHttpCommandQueue* queue, OkHttpCommandFn fn, void* ctx
         return;
     }
 
-    dmArray<OkHttpCommand> tmp;
+    dmArray<Http2Command> tmp;
     {
         DM_MUTEX_SCOPED_LOCK(queue->m_Mutex);
         if (queue->m_Commands.Empty())
