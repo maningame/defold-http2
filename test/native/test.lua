@@ -1,0 +1,321 @@
+-- Cases for the shared C++ layer, driven through the `test` glue of test_main.cpp
+
+local passed = 0
+
+local function case(name, fn)
+	fn()
+	passed = passed + 1
+	print(string.format("ok  %s", name))
+end
+
+local function eq(expected, actual, message)
+	if expected ~= actual then
+		error(string.format("%s: expected <%s>, got <%s>", message, tostring(expected), tostring(actual)), 2)
+	end
+end
+
+-- Fake engine http.request: records the call and returns two values
+local forwarded = {}
+http = {
+	request = function(...)
+		table.insert(forwarded, { n = select("#", ...), ... })
+		return "fwd1", "fwd2"
+	end,
+}
+
+local responses = {}
+
+local function collect(tag)
+	return function(self, id, response)
+		table.insert(responses, { tag = tag, self = self, id = id, response = response })
+	end
+end
+
+local function take_responses()
+	local list = responses
+	responses = {}
+	return list
+end
+
+test.initialize(true, { ["network.http_timeout"] = "7", ["http2.log"] = "1" })
+
+case("module registered with the platform backend", function()
+	eq("test", http2.backend, "backend")
+	eq("function", type(http2.request), "request")
+end)
+
+case("native request: arguments reach the platform", function()
+	http2.request("https://example.com/a?token=secret", "POST", collect("a"),
+		{ ["Content-Type"] = "application/json", ["X-Number"] = 5, [1] = "skipped", ["X-Bool"] = true },
+		"a\0b\255", { timeout = 2.5 })
+
+	local requests = test.requests()
+	eq(1, #requests, "requests")
+	local r = requests[1]
+	eq("https://example.com/a?token=secret", r.url, "url")
+	eq("POST", r.method, "method")
+	eq("a\0b\255", r.body, "binary body")
+	eq(2500, r.timeout_ms, "timeout")
+	eq("application/json", r.headers["Content-Type"], "content-type")
+	eq("5", r.headers["X-Number"], "number header")
+	eq(nil, r.headers["X-Bool"], "boolean header skipped")
+	eq(0, #forwarded, "not forwarded")
+
+	local logs = test.logs()
+	assert(logs:find("Ignoring non%-string data"), "warning for skipped headers")
+end)
+
+case("default timeout is network.http_timeout", function()
+	http2.request("https://example.com/", "GET", collect("t"))
+	eq(7000, test.requests()[1].timeout_ms, "timeout")
+end)
+
+case("success response: fields like http.request plus protocol and sent", function()
+	http2.request("https://example.com/b", "GET", collect("b"))
+	local id = test.requests()[1].id
+
+	test.deliver(id, {
+		status = 206,
+		body = "x\0y",
+		headers = { { "content-type", "text/plain" }, { "content-range", "bytes 10-12/100" } },
+		url = "https://example.com/final",
+		protocol = "h2",
+		sent = true,
+	}, true)
+
+	eq(0, #take_responses(), "nothing before update")
+	test.update()
+
+	local list = take_responses()
+	eq(1, #list, "responses")
+	local response = list[1].response
+	eq("self", list[1].self.name, "self")
+	eq("number", type(list[1].id), "id is the message hash")
+	eq(206, response.status, "status")
+	eq("x\0y", response.response, "body with NUL")
+	eq("text/plain", response.headers["content-type"], "header")
+	eq("https://example.com/final", response.url, "url")
+	eq(10, response.range_start, "range_start")
+	eq(12, response.range_end, "range_end")
+	eq(100, response.document_size, "document_size")
+	eq(nil, response.error, "no error")
+	eq(nil, response.error_kind, "no error kind")
+	eq(true, response.sent, "sent")
+	eq("h2", response.protocol, "protocol")
+	eq(nil, response.path, "no path")
+end)
+
+case("without Content-Range the document is the whole body", function()
+	http2.request("https://example.com/c", "GET", collect("c"))
+	test.deliver(test.requests()[1].id, { status = 200, body = "12345", sent = true })
+	test.update()
+	local response = take_responses()[1].response
+	eq(0, response.range_start, "range_start")
+	eq(4, response.range_end, "range_end")
+	eq(5, response.document_size, "document_size")
+end)
+
+case("failure response: status 0, error, error_kind, sent", function()
+	http2.request("https://example.com/d", "POST", collect("d"), nil, "x")
+	test.deliver(test.requests()[1].id, { status = 0, error = "Unable to resolve host", error_kind = "dns", sent = false })
+	test.update()
+	local response = take_responses()[1].response
+	eq(0, response.status, "status")
+	eq("", response.response, "empty body")
+	eq("Unable to resolve host", response.error, "error")
+	eq("dns", response.error_kind, "kind")
+	eq(false, response.sent, "not sent")
+	eq("table", type(response.headers), "headers table")
+end)
+
+case("unknown and repeated deliveries are dropped", function()
+	local before = test.live_callbacks()
+	http2.request("https://example.com/e", "GET", collect("e"))
+	local id = test.requests()[1].id
+
+	test.deliver(id + 1000, { status = 200, body = "stray" })
+	test.deliver(id, { status = 200, body = "first" })
+	test.deliver(id, { status = 500, body = "second" })
+	test.update()
+
+	local list = take_responses()
+	eq(1, #list, "one callback")
+	eq("first", list[1].response.response, "first result wins")
+	eq(before, test.live_callbacks(), "callback released")
+end)
+
+case("re-entrant delivery from the platform call", function()
+	http2.request("bad://reentrant", "GET", collect("r"))
+	test.requests()
+	test.update()
+	local response = take_responses()[1].response
+	eq("invalid_request", response.error_kind, "kind")
+end)
+
+case("deleted script: callback not called, released", function()
+	local before = test.live_callbacks()
+	http2.request("https://example.com/f", "GET", collect("f"))
+	test.invalidate_all()
+	test.deliver(test.requests()[1].id, { status = 200, body = "late" })
+	test.update()
+	eq(0, #take_responses(), "not called")
+	eq(before, test.live_callbacks(), "released")
+end)
+
+case("path: body saved for status 200 only, through a temp file", function()
+	local path = os.tmpname()
+	os.remove(path)
+
+	http2.request("https://example.com/g", "GET", collect("g"), nil, nil, { path = path })
+	test.deliver(test.requests()[1].id, { status = 200, body = "file\0data", sent = true })
+	test.update()
+
+	local response = take_responses()[1].response
+	eq(path, response.path, "path")
+	eq(nil, response.response, "no response field")
+	eq(nil, response.error, "no error")
+	local file = assert(io.open(path, "rb"))
+	eq("file\0data", file:read("*a"), "file content")
+	file:close()
+	assert(io.open(path .. "._httptmp", "rb") == nil, "temp file removed")
+
+	http2.request("https://example.com/g", "GET", collect("g"), nil, nil, { path = path })
+	test.deliver(test.requests()[1].id, { status = 404, body = "not found", sent = true })
+	test.update()
+	take_responses()
+	file = assert(io.open(path, "rb"))
+	eq("file\0data", file:read("*a"), "file untouched on 404")
+	file:close()
+	os.remove(path)
+
+	http2.request("https://example.com/g", "GET", collect("g"), nil, nil, { path = "/nonexistent-dir/x/y" })
+	test.deliver(test.requests()[1].id, { status = 200, body = "z", sent = true })
+	test.update()
+	response = take_responses()[1].response
+	eq("Failed to write to temp file", response.error, "write error")
+	eq("file", response.error_kind, "write error kind")
+end)
+
+case("report_progress and proxy go to http.request untouched", function()
+	local cb = collect("p")
+	local options = { report_progress = true }
+	local a, b = http2.request("https://example.com/p", "GET", cb, nil, nil, options)
+	eq("fwd1", a, "return value 1")
+	eq("fwd2", b, "return value 2")
+	eq(1, #forwarded, "forwarded")
+	eq(6, forwarded[1].n, "argument count")
+	eq("https://example.com/p", forwarded[1][1], "url")
+	eq(cb, forwarded[1][3], "callback")
+	eq(options, forwarded[1][6], "options")
+
+	http2.request("https://example.com/p", "GET", cb, nil, nil, { proxy = "http://proxy:8080" })
+	eq(2, #forwarded, "proxy forwarded")
+	eq(0, #test.requests(), "platform untouched")
+	forwarded = {}
+end)
+
+case("argument errors are lua errors, nothing leaks", function()
+	local before = test.live_callbacks()
+	local ok, err = pcall(http2.request, nil, "GET", collect("x"))
+	assert(not ok and err:find("string expected"), err)
+	ok, err = pcall(http2.request, "https://example.com/", "GET", "not a function")
+	assert(not ok and err:find("function expected"), err)
+	ok, err = pcall(http2.request, "https://example.com/", "GET", collect("x"), "headers")
+	assert(not ok and err:find("table expected"), err)
+	ok, err = pcall(http2.request, "https://example.com/", "GET", collect("x"), nil, {})
+	assert(not ok and err:find("string expected"), err)
+	ok, err = pcall(http2.request, "https://example.com/", "GET", collect("x"), nil, nil, { timeout = "1" })
+	assert(not ok and err:find("timeout must be a number"), err)
+	ok, err = pcall(http2.request, "https://example.com/", "GET", collect("x"), nil, nil, { path = 1 })
+	assert(not ok and err:find("path must be a string"), err)
+	eq(before, test.live_callbacks(), "no callbacks leaked")
+	eq(0, #test.requests(), "nothing sent")
+end)
+
+case("log line: method, url without the query, status, protocol", function()
+	test.logs()
+	http2.request("https://example.com/h?api_key=secret#frag", "POST", collect("h"))
+	test.deliver(test.requests()[1].id, { status = 201, body = "abc", protocol = "h2", sent = true })
+	test.update()
+	take_responses()
+	local logs = test.logs()
+	assert(logs:find("POST https://example.com/h %-> 201 h2"), logs)
+	assert(not logs:find("secret"), "query not logged")
+end)
+
+case("app focus events reach the platform", function()
+	test.event(false)
+	test.event(true)
+	local events = test.counters().activate
+	eq(false, events[#events - 1], "deactivate")
+	eq(true, events[#events], "activate")
+end)
+
+case("stress: 2000 results from 4 threads, each callback once", function()
+	local before = test.live_callbacks()
+	local count = 0
+	local ids = {}
+
+	for i = 1, 2000 do
+		http2.request("https://example.com/s" .. i, "GET", function(self, id, response)
+			assert(response.status == 200)
+			count = count + 1
+		end)
+	end
+
+	for _, r in ipairs(test.requests()) do
+		table.insert(ids, r.id)
+	end
+
+	test.stress(ids, 4)
+	eq(2000, count, "callbacks")
+	eq(before, test.live_callbacks(), "all released")
+end)
+
+case("finalize: in flight callbacks released, calls canceled, late results dropped", function()
+	http2.request("https://example.com/i", "GET", collect("i"))
+	http2.request("https://example.com/j", "GET", collect("j"))
+	local requests = test.requests()
+	test.deliver(requests[1].id, { status = 200, body = "queued" })
+
+	local cancels = test.counters().cancel_all
+	test.finalize()
+	eq(cancels + 1, test.counters().cancel_all, "cancel_all")
+	eq(0, test.live_callbacks(), "every callback released")
+
+	test.deliver(requests[2].id, { status = 200, body = "late" }, true)
+
+	test.initialize(true, {})
+	test.update()
+	eq(0, #take_responses(), "nothing from the previous state")
+
+	http2.request("https://example.com/k", "GET", collect("k"))
+	local id = test.requests()[1].id
+	assert(id > requests[2].id, "ids are never reused")
+	test.deliver(requests[2].id, { status = 200, body = "stale id" })
+	test.deliver(id, { status = 200, body = "fresh" })
+	test.update()
+	local list = take_responses()
+	eq(1, #list, "only the fresh result")
+	eq("fresh", list[1].response.response, "fresh body")
+end)
+
+case("without a native transport every call goes to http.request", function()
+	test.finalize()
+	test.initialize(false, {})
+	eq("http", http2.backend, "backend")
+
+	local cb = collect("n")
+	http2.request("https://example.com/n", "POST", cb, { a = "b" }, "body")
+	eq(1, #forwarded, "forwarded")
+	eq(5, forwarded[1].n, "argument count")
+	eq("body", forwarded[1][5], "body")
+	eq(0, #test.requests(), "platform untouched")
+
+	http = nil
+	local ok, err = pcall(http2.request, "https://example.com/", "GET", cb)
+	assert(not ok and err:find("http.request is not available"), err)
+	test.finalize()
+end)
+
+print(passed .. " tests passed")

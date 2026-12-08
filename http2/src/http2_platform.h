@@ -1,0 +1,88 @@
+#ifndef HTTP2_PLATFORM_H
+#define HTTP2_PLATFORM_H
+
+#include <dmsdk/sdk.h>
+
+// Result of one request. Filled on a network thread, every buffer is malloc'ed
+// and owned by the result until it is delivered or freed
+struct Http2Result
+{
+    Http2Result()
+    : m_Status(0)
+    , m_Body(0)
+    , m_BodyLength(0)
+    , m_Headers(0)
+    , m_HeadersLength(0)
+    , m_Url(0)
+    , m_Error(0)
+    , m_ErrorKind(0)
+    , m_Protocol(0)
+    , m_Sent(false)
+    {
+    }
+
+    int32_t     m_Status;           // HTTP status, 0 without a response
+    char*       m_Body;             // response body, m_BodyLength bytes (+ terminating zero)
+    uint32_t    m_BodyLength;
+    char*       m_Headers;          // "name\0value\0" pairs, names in lower case
+    uint32_t    m_HeadersLength;
+    char*       m_Url;              // final url
+    char*       m_Error;            // 0 on success
+    char*       m_ErrorKind;        // 0 on success: dns, connect, timeout, ssl, io, canceled, invalid_request
+    char*       m_Protocol;         // "h2", "http/1.1", 0 without a response
+    bool        m_Sent;             // the request started going out to the server
+};
+
+void Http2_FreeResult(Http2Result* result);
+
+// Hands a finished request to the extension. Thread safe, may be called from
+// any thread, also re-entrantly from Http2Platform_Request. Takes ownership of
+// the result buffers: they are freed here if the request is unknown (already
+// delivered, or it belonged to a destroyed lua state)
+void Http2_DeliverResult(uint64_t id, Http2Result* result);
+
+// Copies a string with malloc, 0 for 0
+char* Http2_StrDup(const char* text);
+
+struct Http2Settings
+{
+    int32_t m_ConnectTimeout;       // seconds
+    int32_t m_ReadTimeout;          // seconds
+    int32_t m_WriteTimeout;         // seconds
+    int32_t m_MaxIdleConnections;
+    int32_t m_KeepAliveDuration;    // minutes
+    int32_t m_MaxRequestsPerHost;
+    int32_t m_PingInterval;         // seconds, 0 = off
+};
+
+struct Http2PlatformRequest
+{
+    uint64_t    m_Id;
+    const char* m_Url;
+    uint32_t    m_UrlLength;
+    const char* m_Method;
+    uint32_t    m_MethodLength;
+    const char* m_Headers;          // "name\0value\0" pairs, may be 0
+    uint32_t    m_HeadersLength;
+    const char* m_Body;             // may be 0
+    uint32_t    m_BodyLength;
+    uint32_t    m_TimeoutMs;        // whole call, 0 = no limit
+};
+
+// Platform transport (OkHttp on Android, NSURLSession on iOS, none elsewhere).
+// Every function is called on the engine main thread.
+
+// The transport lives for the whole process and survives sys.reboot. Returns
+// false if there is no native transport: requests then go to http.request
+bool        Http2Platform_Initialize(HConfigFile config, const Http2Settings* settings);
+// Starts a request. Its result must reach Http2_DeliverResult exactly once,
+// also when the request cannot be built
+void        Http2Platform_Request(const Http2PlatformRequest* request);
+// Cancels every request in flight (lua state finalize)
+void        Http2Platform_CancelAll();
+// App focus changes: pooled connections may be dead after the background
+void        Http2Platform_OnActivate(bool is_active);
+// "okhttp", "nsurlsession"
+const char* Http2Platform_Name();
+
+#endif // HTTP2_PLATFORM_H

@@ -1,0 +1,504 @@
+// Desktop test of the shared C++ layer: http2.cpp + http2_queue.cpp run on plain
+// Lua 5.1 with a stub dmsdk and a recording platform. The test cases are in
+// test.lua; this file is the glue they drive through the global `test` table.
+
+#include <dmsdk/sdk.h>
+
+#include <stdarg.h>
+
+#include <map>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "http2_platform.h"
+
+// ---- stub dmsdk implementation
+
+static std::string g_Logs;
+static std::mutex  g_LogMutex;
+
+void TestLog(const char* level, const char* format, ...)
+{
+    char buffer[2048];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+
+    std::lock_guard<std::mutex> lock(g_LogMutex);
+    g_Logs += std::string(level) + ": " + buffer + "\n";
+}
+
+struct ConfigFile
+{
+    std::map<std::string, std::string> m_Values;
+};
+
+int32_t ConfigFileGetInt(HConfigFile config, const char* key, int32_t default_value)
+{
+    std::map<std::string, std::string>::iterator it = config->m_Values.find(key);
+    return it != config->m_Values.end() ? atoi(it->second.c_str()) : default_value;
+}
+
+float ConfigFileGetFloat(HConfigFile config, const char* key, float default_value)
+{
+    std::map<std::string, std::string>::iterator it = config->m_Values.find(key);
+    return it != config->m_Values.end() ? (float)atof(it->second.c_str()) : default_value;
+}
+
+namespace dmScript
+{
+    std::atomic<int> g_LiveCallbacks(0);
+    static std::set<LuaCallbackInfo*> g_Callbacks;
+    static int g_SelfRef = LUA_NOREF;
+
+    LuaCallbackInfo* CreateCallback(lua_State* L, int index)
+    {
+        if (g_SelfRef == LUA_NOREF)
+        {
+            lua_newtable(L);
+            lua_pushstring(L, "self");
+            lua_setfield(L, -2, "name");
+            g_SelfRef = luaL_ref(L, LUA_REGISTRYINDEX);
+        }
+
+        LuaCallbackInfo* callback = new LuaCallbackInfo;
+        callback->m_L = L;
+        lua_pushvalue(L, index);
+        callback->m_FunctionRef = luaL_ref(L, LUA_REGISTRYINDEX);
+        callback->m_SelfRef = g_SelfRef;
+        callback->m_IsValid = true;
+
+        g_Callbacks.insert(callback);
+        ++g_LiveCallbacks;
+
+        return callback;
+    }
+
+    bool IsCallbackValid(LuaCallbackInfo* callback)
+    {
+        return g_Callbacks.count(callback) != 0 && callback->m_IsValid;
+    }
+
+    lua_State* GetCallbackLuaContext(LuaCallbackInfo* callback)
+    {
+        return callback->m_L;
+    }
+
+    bool SetupCallback(LuaCallbackInfo* callback)
+    {
+        lua_rawgeti(callback->m_L, LUA_REGISTRYINDEX, callback->m_FunctionRef);
+        lua_rawgeti(callback->m_L, LUA_REGISTRYINDEX, callback->m_SelfRef);
+        return true;
+    }
+
+    void TeardownCallback(LuaCallbackInfo*)
+    {
+    }
+
+    void DestroyCallback(LuaCallbackInfo* callback)
+    {
+        assert(g_Callbacks.count(callback) == 1 && "callback destroyed twice or never created");
+        g_Callbacks.erase(callback);
+        luaL_unref(callback->m_L, LUA_REGISTRYINDEX, callback->m_FunctionRef);
+        delete callback;
+        --g_LiveCallbacks;
+    }
+
+    void PushHash(lua_State* L, dmhash_t hash)
+    {
+        lua_pushnumber(L, (lua_Number)(hash & 0xffffffff));
+    }
+
+    int PCall(lua_State* L, int nargs, int nresult)
+    {
+        int result = lua_pcall(L, nargs, nresult, 0);
+
+        if (result != 0)
+        {
+            TestLog("ERROR", "callback failed: %s", lua_tostring(L, -1));
+            lua_pop(L, 1);
+        }
+
+        return result;
+    }
+
+    void InvalidateAll()
+    {
+        for (std::set<LuaCallbackInfo*>::iterator it = g_Callbacks.begin(); it != g_Callbacks.end(); ++it)
+        {
+            (*it)->m_IsValid = false;
+        }
+    }
+}
+
+// ---- recording platform
+
+struct RecordedRequest
+{
+    uint64_t    m_Id;
+    std::string m_Url;
+    std::string m_Method;
+    std::string m_Headers;
+    std::string m_Body;
+    uint32_t    m_TimeoutMs;
+};
+
+static std::vector<RecordedRequest> g_Requests;
+static bool g_PlatformAvailable = true;
+static int  g_PlatformInitCount = 0;
+static int  g_CancelAllCount = 0;
+static std::vector<bool> g_ActivateEvents;
+
+bool Http2Platform_Initialize(HConfigFile config, const Http2Settings* settings)
+{
+    ++g_PlatformInitCount;
+    return g_PlatformAvailable;
+}
+
+void Http2Platform_Request(const Http2PlatformRequest* request)
+{
+    RecordedRequest r;
+    r.m_Id = request->m_Id;
+    r.m_Url.assign(request->m_Url, request->m_UrlLength);
+    r.m_Method.assign(request->m_Method, request->m_MethodLength);
+    if (request->m_Headers)
+        r.m_Headers.assign(request->m_Headers, request->m_HeadersLength);
+    if (request->m_Body)
+        r.m_Body.assign(request->m_Body, request->m_BodyLength);
+    r.m_TimeoutMs = request->m_TimeoutMs;
+    g_Requests.push_back(r);
+
+    // A request the platform cannot build is reported re-entrantly, like
+    // Http2.request does on Android
+    if (r.m_Url == "bad://reentrant")
+    {
+        Http2Result result;
+        result.m_Error = Http2_StrDup("Invalid url");
+        result.m_ErrorKind = Http2_StrDup("invalid_request");
+        Http2_DeliverResult(request->m_Id, &result);
+    }
+}
+
+void Http2Platform_CancelAll()
+{
+    ++g_CancelAllCount;
+}
+
+void Http2Platform_OnActivate(bool is_active)
+{
+    g_ActivateEvents.push_back(is_active);
+}
+
+const char* Http2Platform_Name()
+{
+    return "test";
+}
+
+// ---- lua glue
+
+static lua_State*    g_L = 0;
+static ConfigFile    g_Config;
+static ExtensionParams g_Params;
+
+static char* CopyField(lua_State* L, int table, const char* name, uint32_t* length)
+{
+    lua_getfield(L, table, name);
+    char* copy = 0;
+
+    if (lua_isstring(L, -1))
+    {
+        size_t size = 0;
+        const char* text = lua_tolstring(L, -1, &size);
+        copy = (char*)malloc(size + 1);
+        memcpy(copy, text, size);
+        copy[size] = '\0';
+
+        if (length)
+            *length = (uint32_t)size;
+    }
+
+    lua_pop(L, 1);
+    return copy;
+}
+
+// Builds a result from a lua table: status, body, headers (array of {name, value}),
+// url, error, error_kind, sent, protocol
+static Http2Result ResultFromTable(lua_State* L, int table)
+{
+    Http2Result result;
+
+    lua_getfield(L, table, "status");
+    result.m_Status = (int32_t)lua_tointeger(L, -1);
+    lua_pop(L, 1);
+
+    result.m_Body = CopyField(L, table, "body", &result.m_BodyLength);
+    result.m_Url = CopyField(L, table, "url", 0);
+    result.m_Error = CopyField(L, table, "error", 0);
+    result.m_ErrorKind = CopyField(L, table, "error_kind", 0);
+    result.m_Protocol = CopyField(L, table, "protocol", 0);
+
+    lua_getfield(L, table, "sent");
+    result.m_Sent = lua_toboolean(L, -1) != 0;
+    lua_pop(L, 1);
+
+    lua_getfield(L, table, "headers");
+    if (lua_istable(L, -1))
+    {
+        std::string blob;
+        int count = (int)lua_objlen(L, -1);
+
+        for (int i = 1; i <= count; ++i)
+        {
+            lua_rawgeti(L, -1, i);
+            lua_rawgeti(L, -1, 1);
+            lua_rawgeti(L, -2, 2);
+            blob += lua_tostring(L, -2);
+            blob.push_back('\0');
+            blob += lua_tostring(L, -1);
+            blob.push_back('\0');
+            lua_pop(L, 3);
+        }
+
+        result.m_Headers = (char*)malloc(blob.size() + 1);
+        memcpy(result.m_Headers, blob.data(), blob.size());
+        result.m_HeadersLength = (uint32_t)blob.size();
+    }
+    lua_pop(L, 1);
+
+    return result;
+}
+
+static int Test_Initialize(lua_State* L)
+{
+    g_PlatformAvailable = lua_toboolean(L, 1) != 0;
+    g_Config.m_Values.clear();
+
+    if (lua_istable(L, 2))
+    {
+        lua_pushnil(L);
+        while (lua_next(L, 2))
+        {
+            lua_pushvalue(L, -2);
+            g_Config.m_Values[lua_tostring(L, -1)] = lua_tostring(L, -2);
+            lua_pop(L, 2);
+        }
+    }
+
+    g_TestExtension.m_Initialize(&g_Params);
+    return 0;
+}
+
+static int Test_Finalize(lua_State* L)
+{
+    g_TestExtension.m_Finalize(&g_Params);
+    return 0;
+}
+
+static int Test_Update(lua_State* L)
+{
+    g_TestExtension.m_Update(&g_Params);
+    return 0;
+}
+
+static int Test_Event(lua_State* L)
+{
+    ExtensionEvent event;
+    event.m_Event = lua_toboolean(L, 1) ? EXTENSION_EVENT_ID_ACTIVATEAPP : EXTENSION_EVENT_ID_DEACTIVATEAPP;
+    g_TestExtension.m_OnEvent(&g_Params, &event);
+    return 0;
+}
+
+static int Test_Requests(lua_State* L)
+{
+    lua_newtable(L);
+
+    for (size_t i = 0; i < g_Requests.size(); ++i)
+    {
+        const RecordedRequest& r = g_Requests[i];
+        lua_newtable(L);
+        lua_pushnumber(L, (lua_Number)r.m_Id);
+        lua_setfield(L, -2, "id");
+        lua_pushlstring(L, r.m_Url.data(), r.m_Url.size());
+        lua_setfield(L, -2, "url");
+        lua_pushlstring(L, r.m_Method.data(), r.m_Method.size());
+        lua_setfield(L, -2, "method");
+        lua_pushlstring(L, r.m_Body.data(), r.m_Body.size());
+        lua_setfield(L, -2, "body");
+        lua_pushnumber(L, r.m_TimeoutMs);
+        lua_setfield(L, -2, "timeout_ms");
+
+        lua_newtable(L);
+        size_t offset = 0;
+        while (offset < r.m_Headers.size())
+        {
+            std::string name(r.m_Headers.c_str() + offset);
+            offset += name.size() + 1;
+            std::string value(r.m_Headers.c_str() + offset);
+            offset += value.size() + 1;
+            lua_pushstring(L, value.c_str());
+            lua_setfield(L, -2, name.c_str());
+        }
+        lua_setfield(L, -2, "headers");
+
+        lua_rawseti(L, -2, (int)i + 1);
+    }
+
+    g_Requests.clear();
+    return 1;
+}
+
+static int Test_Deliver(lua_State* L)
+{
+    uint64_t id = (uint64_t)luaL_checknumber(L, 1);
+    luaL_checktype(L, 2, LUA_TTABLE);
+    Http2Result result = ResultFromTable(L, 2);
+
+    if (lua_toboolean(L, 3))
+    {
+        std::thread thread([id, result]() mutable { Http2_DeliverResult(id, &result); });
+        thread.join();
+    }
+    else
+    {
+        Http2_DeliverResult(id, &result);
+    }
+
+    return 0;
+}
+
+// Delivers a result for every id from several threads at once
+static int Test_Stress(lua_State* L)
+{
+    luaL_checktype(L, 1, LUA_TTABLE);
+    int thread_count = (int)luaL_checkinteger(L, 2);
+    std::vector<uint64_t> ids;
+
+    for (int i = 1; i <= (int)lua_objlen(L, 1); ++i)
+    {
+        lua_rawgeti(L, 1, i);
+        ids.push_back((uint64_t)lua_tonumber(L, -1));
+        lua_pop(L, 1);
+    }
+
+    std::atomic<int> finished(0);
+    std::vector<std::thread> threads;
+
+    for (int t = 0; t < thread_count; ++t)
+    {
+        threads.push_back(std::thread([t, thread_count, &ids, &finished]() {
+            for (size_t i = t; i < ids.size(); i += thread_count)
+            {
+                Http2Result result;
+                result.m_Status = 200;
+                result.m_Body = Http2_StrDup("ok");
+                result.m_BodyLength = 2;
+                result.m_Sent = true;
+                Http2_DeliverResult(ids[i], &result);
+                // Every id twice: the second delivery must be dropped
+                Http2Result duplicate;
+                duplicate.m_Status = 500;
+                Http2_DeliverResult(ids[i], &duplicate);
+            }
+            ++finished;
+        }));
+    }
+
+    // The main thread keeps flushing while the network threads deliver
+    while (finished < thread_count)
+    {
+        g_TestExtension.m_Update(&g_Params);
+    }
+
+    for (size_t i = 0; i < threads.size(); ++i)
+    {
+        threads[i].join();
+    }
+
+    g_TestExtension.m_Update(&g_Params);
+    return 0;
+}
+
+static int Test_LiveCallbacks(lua_State* L)
+{
+    lua_pushinteger(L, dmScript::g_LiveCallbacks);
+    return 1;
+}
+
+static int Test_InvalidateAll(lua_State* L)
+{
+    dmScript::InvalidateAll();
+    return 0;
+}
+
+static int Test_Counters(lua_State* L)
+{
+    lua_newtable(L);
+    lua_pushinteger(L, g_CancelAllCount);
+    lua_setfield(L, -2, "cancel_all");
+    lua_pushinteger(L, g_PlatformInitCount);
+    lua_setfield(L, -2, "platform_init");
+    lua_newtable(L);
+    for (size_t i = 0; i < g_ActivateEvents.size(); ++i)
+    {
+        lua_pushboolean(L, g_ActivateEvents[i]);
+        lua_rawseti(L, -2, (int)i + 1);
+    }
+    lua_setfield(L, -2, "activate");
+    return 1;
+}
+
+static int Test_Logs(lua_State* L)
+{
+    std::lock_guard<std::mutex> lock(g_LogMutex);
+    lua_pushstring(L, g_Logs.c_str());
+    g_Logs.clear();
+    return 1;
+}
+
+static const luaL_Reg TEST_FUNCTIONS[] = {
+    {"initialize", Test_Initialize},
+    {"finalize", Test_Finalize},
+    {"update", Test_Update},
+    {"event", Test_Event},
+    {"requests", Test_Requests},
+    {"deliver", Test_Deliver},
+    {"stress", Test_Stress},
+    {"live_callbacks", Test_LiveCallbacks},
+    {"invalidate_all", Test_InvalidateAll},
+    {"counters", Test_Counters},
+    {"logs", Test_Logs},
+    {0, 0}
+};
+
+int main(int argc, char** argv)
+{
+    if (argc < 2)
+    {
+        fprintf(stderr, "usage: %s test.lua\n", argv[0]);
+        return 2;
+    }
+
+    g_L = luaL_newstate();
+    luaL_openlibs(g_L);
+    luaL_register(g_L, "test", TEST_FUNCTIONS);
+    lua_pop(g_L, 1);
+
+    g_Params.m_ConfigFile = &g_Config;
+    g_Params.m_ResourceFactory = 0;
+    g_Params.m_L = g_L;
+
+    int result = luaL_dofile(g_L, argv[1]);
+
+    if (result != 0)
+    {
+        fprintf(stderr, "%s\n", lua_tostring(g_L, -1));
+        fprintf(stderr, "--- extension log\n%s", g_Logs.c_str());
+    }
+
+    lua_close(g_L);
+
+    return result == 0 ? 0 : 1;
+}

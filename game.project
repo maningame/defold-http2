@@ -1,17 +1,24 @@
+[project]
+title = defold-http2
+
 [bootstrap]
 main_collection = /example/example.collectionc
 
-[script]
-shared_state = 1
+[input]
+game_binding = /input/game.input_bindingc
 
 [display]
 width = 960
 height = 640
 
-[project]
-title = defold-http2
-developer = maningame
-publisher = maningame
+[script]
+shared_state = 1
 
 [library]
-include_dirs = extension-http2
+include_dirs = http2
+
+[http2]
+log = 1
+
+[test]
+exit = 0

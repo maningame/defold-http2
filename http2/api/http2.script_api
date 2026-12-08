@@ -1,0 +1,48 @@
+- name: http2
+  type: table
+  desc: HTTP/2 requests with the signature and the response of http.request. OkHttp on Android,
+        NSURLSession on iOS; on other platforms the call goes to http.request.
+
+  members:
+  - name: request
+    type: function
+    desc: Perform an HTTP/HTTPS request. Same arguments and callback as http.request. The callback
+          is called once. Options report_progress and proxy send the request through http.request.
+
+    parameters:
+    - name: url
+      type: string
+      desc: Target url
+
+    - name: method
+      type: string
+      desc: HTTP method, e.g. "GET", "POST"
+
+    - name: callback
+      type: function
+      desc: Response callback function(self, id, response). The response has the http.request
+            fields status, response (or path), headers (lower case names), url, range_start,
+            range_end, document_size, plus error and error_kind on failure, sent and protocol.
+            error_kind is one of dns, connect, timeout, ssl, io, canceled, invalid_request, file.
+            sent is false when the request never reached the network, so repeating it is safe.
+
+    - name: headers
+      type: table
+      optional: true
+      desc: Request headers
+
+    - name: post_data
+      type: string
+      optional: true
+      desc: Request body, binary safe
+
+    - name: options
+      type: table
+      optional: true
+      desc: timeout (seconds, limit of the whole request, default network.http_timeout),
+            path (save the body to this file for status 200), report_progress and proxy
+            (handled by http.request), ignore_cache and chunked_transfer (ignored)
+
+  - name: backend
+    type: string
+    desc: Transport in use - "okhttp", "nsurlsession" or "http"

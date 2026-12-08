@@ -1,8 +1,106 @@
-function init(self)
-	local url = "https://defold.com/"
-	local method = "GET"
+-- Every http2 feature on one screen, as real requests. Headless:
+--   <engine> --config=test.exit=1   (exit code 0 means every request passed)
+-- The echo server is httpbin; [http2_example] base_url in game.project points elsewhere.
 
-	http2.request(url, method, function(self, response)
-		pprint(response)
+local BASE_URL = sys.get_config_string("http2_example.base_url", "https://httpbin.org")
+local DEADLINE = 60
+
+local function check(self, name, url, method, headers, body, options, verify)
+	self.pending = self.pending + 1
+
+	http2.request(url, method, function(_, _, response)
+		local is_ok, result = pcall(verify, response)
+		is_ok = is_ok and result ~= false
+
+		local line = string.format("%s %-34s status=%s %s", is_ok and "PASS" or "FAIL", name, tostring(response.status),
+			tostring(response.protocol or response.error_kind or ""))
+
+		print("[http2-example] " .. line)
+		table.insert(self.lines, line)
+
+		self.passed = self.passed + (is_ok and 1 or 0)
+		self.failed = self.failed + (is_ok and 0 or 1)
+		self.pending = self.pending - 1
+	end, headers, body, options)
+end
+
+local function is_native()
+	return http2.backend ~= "http"
+end
+
+function init(self)
+	self.lines = {}
+	self.passed = 0
+	self.failed = 0
+	self.pending = 0
+	self.started_at = socket.gettime()
+
+	check(self, "GET", BASE_URL .. "/get?x=1", "GET", nil, nil, nil, function(r)
+		return r.status == 200 and r.error == nil and r.headers["content-type"] ~= nil
+			and (r.sent == true or not is_native())
 	end)
+
+	check(self, "POST keeps Content-Type", BASE_URL .. "/anything", "POST",
+		{ ["Content-Type"] = "application/json" }, '{"a":1}', nil, function(r)
+		local echo = json.decode(r.response)
+		return r.status == 200 and echo.headers["Content-Type"] == "application/json" and echo.data == '{"a":1}'
+	end)
+
+	check(self, "binary body", BASE_URL .. "/anything", "POST",
+		{ ["Content-Type"] = "application/octet-stream" }, "a\0b\255c", nil, function(r)
+		return r.status == 200 and #json.decode(r.response).data > 0
+	end)
+
+	check(self, "HEAD", BASE_URL .. "/get", "HEAD", nil, nil, nil, function(r)
+		return r.status == 200 and r.response == ""
+	end)
+
+	check(self, "404 is a response, not an error", BASE_URL .. "/status/404", "GET", nil, nil, nil, function(r)
+		return r.status == 404 and r.error == nil
+	end)
+
+	check(self, "timeout limits the whole request", BASE_URL .. "/delay/5", "GET", nil, nil, { timeout = 1 }, function(r)
+		return r.status == 0 and (r.error_kind == "timeout" or not is_native())
+	end)
+
+	check(self, "DNS failure is not sent", "https://no-such-host.invalid/", "POST", nil, "x", nil, function(r)
+		return r.status == 0 and (r.sent == false or not is_native())
+	end)
+
+	local path = sys.get_save_file("http2-example", "download.json")
+
+	check(self, "options.path saves the body", BASE_URL .. "/json", "GET", nil, nil, { path = path }, function(r)
+		local file = io.open(path, "rb")
+		local size = file and #file:read("*a") or 0
+
+		if file then
+			file:close()
+		end
+
+		return r.status == 200 and r.path == path and r.response == nil and size > 0
+	end)
+end
+
+function update(self)
+	local is_timed_out = self.pending > 0 and socket.gettime() - self.started_at > DEADLINE
+
+	if (self.pending == 0 or is_timed_out) and not self.is_done then
+		self.is_done = true
+		self.failed = self.failed + self.pending
+
+		local summary = string.format("http2 %s: %d passed, %d failed%s", http2.backend, self.passed, self.failed,
+			is_timed_out and " (timed out)" or "")
+
+		print("[http2-example] " .. summary)
+		table.insert(self.lines, 1, summary)
+		table.insert(self.lines, 2, "")
+
+		if sys.get_config_int("test.exit", 0) == 1 then
+			sys.exit(self.failed == 0 and 0 or 1)
+		end
+	end
+
+	for i, line in ipairs(self.lines) do
+		msg.post("@render:", "draw_debug_text", { text = line, position = vmath.vector3(20, 620 - (i - 1) * 24, 0), color = vmath.vector4(1, 1, 1, 1) })
+	end
 end
