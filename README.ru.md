@@ -1,0 +1,134 @@
+<p align="center">
+  <img alt="HTTP/2 for Defold" src=".github/media/banner.png" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://github.com/maningame/defold-http2/releases"><img alt="Release" src="https://img.shields.io/github/v/release/maningame/defold-http2?style=flat-square&label=release&color=FFD100"></a>
+  <img alt="Defold 1.12.4+" src="https://img.shields.io/badge/Defold-1.12.4%2B-111314?style=flat-square">
+  <img alt="Android, iOS" src="https://img.shields.io/badge/platform-Android%20%7C%20iOS-111314?style=flat-square">
+  <img alt="MIT" src="https://img.shields.io/badge/license-MIT-111314?style=flat-square">
+</p>
+
+<p align="center"><a href="README.md">English</a> · <b>Русский</b></p>
+
+`http.request` с HTTP/2: те же аргументы и тот же ответ, а запрос идёт через [OkHttp](https://square.github.io/okhttp/) 5
+на Android и `NSURLSession` на iOS. Это даёт HTTP/2, gzip, переиспользование соединений, быстрый откат с IPv6 на IPv4,
+срок на весь запрос и никаких тихих повторов POST — у движкового клиента HTTP/1.1 ничего этого нет. На остальных
+платформах `http2.request` вызывает `http.request`, поэтому проверки платформы в коде игры не нужны.
+
+| | |
+|---|---|
+| Транспорт | OkHttp 5.5.1 на Android, NSURLSession на iOS |
+| Defold | 1.12.4 и новее |
+| Платформы | Android 5.0+, iOS · на остальных вызов уходит в `http.request` |
+| Зависимости | нет |
+
+## Подключение
+
+В `game.project` → **Project → Dependencies**, затем **Project → Fetch Libraries**:
+
+```ini
+https://github.com/maningame/defold-http2/archive/refs/tags/2.0.0.zip
+```
+
+## Быстрый старт
+
+```lua
+http2.request("https://example.com/api", "POST", function(self, id, response)
+  if response.status == 0 then
+    print("сбой:", response.error_kind, response.error, "можно повторить:", response.sent == false)
+    return
+  end
+
+  print(response.status, response.protocol, response.headers["content-type"])
+end, { ["Content-Type"] = "application/json" }, json.encode({ a = 1 }), { timeout = 10 })
+```
+
+## Настройка
+
+Необязательная, секция `[http2]` в `game.project`:
+
+| Ключ | По умолчанию | |
+|---|---|---|
+| `connect_timeout` | 10 | секунд на открытие соединения (Android) |
+| `read_timeout` | 10 | самая долгая тишина в ожидании данных |
+| `write_timeout` | 10 | самая долгая остановка при отправке (Android) |
+| `max_requests_per_host` | 16 | запросов к одному хосту одновременно, остальные ждут |
+| `max_idle_connections` | 5 | простаивающих соединений в пуле (Android) |
+| `keep_alive_duration` | 5 | минут живёт простаивающее соединение (Android) |
+| `ping_interval` | 30 | секунд между пингами HTTP/2: мёртвое соединение закрывается, а не вешает следующий запрос (Android) |
+| `log` | 0 | строка в лог на запрос: метод, адрес без query, статус, протокол, время, размер |
+
+- Android нужен `android.minimum_sdk_version` не ниже 21. С Defold 1.12.4 это значение по умолчанию; старые проекты, где
+  осталось 19, не соберутся.
+- На Android простаивающие соединения сбрасываются, когда приложение возвращается после 10 секунд и больше в фоне.
+
+## API
+
+| Вызов | Что делает |
+|---|---|
+| `http2.request(url, method, callback, [headers], [post_data], [options])` | То же, что [`http.request`](https://defold.com/ref/stable/http/); вызывает `callback(self, id, response)` один раз |
+| `http2.backend` | Транспорт: `"okhttp"`, `"nsurlsession"` или `"http"` |
+
+В ответе поля `http.request` и ещё три:
+
+| Поле | |
+|---|---|
+| `status` | код HTTP, `0`, если ответа нет |
+| `response` | тело, бинарные данные целы; нет, если задан `options.path` |
+| `path` | `options.path`; тело пишется туда только при статусе 200 |
+| `headers` | имена в нижнем регистре, повторы склеены через `", "` |
+| `url` | конечный адрес после редиректов |
+| `range_start`, `range_end`, `document_size` | из `Content-Range`, иначе всё тело |
+| `error` | текст ошибки, только при сбое |
+| `error_kind` | только при сбое: `dns`, `connect`, `timeout`, `ssl`, `io`, `canceled`, `invalid_request`, `file` |
+| `sent` | `false`, если запрос не дошёл до сети: повторять безопасно |
+| `protocol` | `h2`, `http/1.1`, `h3` (iOS) |
+
+`error_kind`, `sent` и `protocol` дают только нативные транспорты; когда вызов ушёл в `http.request`, их нет.
+
+| Опция | |
+|---|---|
+| `timeout` | срок **всего** запроса в секундах, по умолчанию `network.http_timeout` (0 — без срока) |
+| `path` | сохранить тело в файл через временный файл, только при статусе 200 |
+| `report_progress`, `proxy` | запрос уходит в `http.request`, который их умеет |
+| `ignore_cache`, `chunked_transfer` | не действуют: HTTP-кеша нет, кодировку выбирает транспорт |
+
+Подсказки редактора: `http2/api/http2.script_api`. Все вызовы на одном экране: `example/`.
+
+## Чем отличается от http.request
+
+- **Сам повторяется только GET.** OkHttp повторяет запрос, если соединение из пула оборвалось после отправки; для POST и
+  прочих методов это выключено: сервер мог уже выполнить первую попытку. Такой сбой приходит как `status = 0` с
+  `sent = true`, и повторять ли, решает игра.
+- **Content-Type — тот, что задала игра.** Без заголовка тело на Android уходит без типа, как у `http.request`; iOS сам
+  ставит `application/x-www-form-urlencoded`.
+- **Сжатие включено само.** Не ставьте `Accept-Encoding` руками: тогда OkHttp оставит тело сжатым.
+- **Открытый `http://` подчиняется политике платформы**: cleartext на Android 9+ и App Transport Security на iOS.
+  Движковый клиент их не замечает.
+- **Коллбэк принадлежит скрипту.** Если экземпляр скрипта удалён до ответа, коллбэк не вызывается, как у `http.request`.
+- После `sys.reboot` запросы прежнего Lua-состояния отменяются, их результаты отбрасываются; пул соединений живёт дальше.
+
+## Переход с 1.x
+
+- Коллбэк `function(self, id, response)` вместо `function(self, response)`.
+- `response.error` при успехе `nil`, а не `""`; имена заголовков всегда в нижнем регистре.
+- Шестой аргумент `options` работает (`timeout`, `path`).
+- Тело уходит как есть: Content-Type `application/x-www-form-urlencoded` сам больше не ставится.
+- `http2` есть на всех платформах, проверки `if http2 and is_android()` можно убрать.
+
+## Тесты
+
+- `test/run-java-tests.sh`: Java-часть на JVM против MockWebServer, 17 случаев (POST не повторяется, срок всего
+  запроса, виды ошибок, бинарные тела, HTTP/2) и сверка имён и сигнатур JNI из C++ со скомпилированными классами.
+- `test/run-native-tests.sh`: общий C++-слой на Lua 5.1 под ASan и UBSan, 17 случаев (доставка, владение коллбэками
+  через `sys.reboot`, 2000 ответов из 4 потоков, `options.path`, передача в `http.request`).
+- В движке: запустите проект с `--config=test.exit=1`, код выхода 0 значит, что все запросы `example/` прошли. Сборка
+  проверена на Defold 1.12.4, 1.13.0 и 1.14.1 для Android и iOS.
+
+## Лицензия
+
+MIT © Maningame. Сделано [Maningame](https://github.com/maningame) ·
+[все наши расширения Defold](https://defold.com/authors/maningame/)
+
+<sub>Робот Android на шапке воспроизведён по работе Google, CC BY 3.0.</sub>

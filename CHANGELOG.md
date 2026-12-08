@@ -1,0 +1,33 @@
+# Changelog
+
+## 2.0.0 — 2026-12-08
+
+The API of `http.request`, a native transport on iOS, and the network behaviour fixed. Breaking: see Migrating from
+1.x in the README.
+
+- `http2.request(url, method, callback, [headers], [post_data], [options])` takes the arguments of `http.request` and
+  calls `callback(self, id, response)` with its fields: `status`, `response` or `path`, `headers`, `url`, `range_start`,
+  `range_end`, `document_size`. Extra fields: `error_kind`, `sent` (`false` means the request never reached the
+  network), `protocol`. `error` is present only on failure.
+- `http2` exists on every platform: without a native transport, and for `report_progress` and `proxy`, the call goes
+  to `http.request`. `http2.backend` tells which transport is in use.
+- iOS: `NSURLSession`, HTTP/2 and HTTP/3, system gzip/br.
+- Android: OkHttp 5.5.1 (was 4.12.0). Fast IPv6/IPv4 fallback, up to 16 requests per host, HTTP/2 pings, idle
+  connections dropped after the app spent 10 s or more in the background. One client per process, it survives
+  `sys.reboot`; calls of the previous Lua state are canceled.
+- Only GET is repeated silently on a broken connection; POST and other methods come back as a failure with
+  `sent = true`.
+- `options.timeout` limits the whole request; the default is `network.http_timeout`. `options.path` saves the body to
+  a file for status 200, through a temporary file.
+- Bodies are binary safe both ways: they cross JNI as `byte[]`, not as modified UTF-8 strings.
+- The `Content-Type` header of the game is kept (was replaced with `application/x-www-form-urlencoded`), no type is
+  added without it. `HEAD` works. Header names are lower case, repeated headers are joined.
+- New settings `write_timeout`, `max_requests_per_host`, `ping_interval`. `log` prints one line per request without
+  the query, headers and bodies; the OkHttp logging interceptor is gone.
+- ProGuard keep rules, `http2/api/http2.script_api`, the library folder renamed to `http2/`.
+- Needs `android.minimum_sdk_version` 21, the default since Defold 1.12.4.
+
+## 1.x
+
+Untagged releases of the former `defold-okhttp`: OkHttp 4.12.0 on Android only, own callback
+`function(self, response)`, timeouts only in `game.project`.
