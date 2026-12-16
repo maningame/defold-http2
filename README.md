@@ -29,7 +29,7 @@ platform checks.
 Add to `game.project` → **Project → Dependencies**, then **Project → Fetch Libraries**:
 
 ```ini
-https://github.com/maningame/defold-http2/archive/refs/tags/2.0.0.zip
+https://github.com/maningame/defold-http2/archive/refs/tags/2.0.1.zip
 ```
 
 ## Quick start
@@ -126,10 +126,12 @@ Editor hints: `http2/api/http2.script_api`. Every call on one screen: `example/`
 - `test/run-java-tests.sh`: the Java side on the JVM against MockWebServer, 17 cases (no repeat of POST, whole-call
   timeout, error kinds, binary bodies, HTTP/2), plus a check that the JNI names and signatures in the C++ code match
   the compiled classes.
-- `test/run-native-tests.sh`: the shared C++ layer on Lua 5.1 under ASan and UBSan, 17 cases (delivery, ownership of
-  callbacks across `sys.reboot`, 2000 results from 4 threads, `options.path`, forwarding to `http.request`).
+- `test/run-native-tests.sh`: the shared C++ layer on Lua 5.1 under ASan and UBSan, 18 cases (delivery, ownership of
+  callbacks across `sys.reboot`, 2000 results from 4 threads, `options.path`, forwarding to `http.request`, app focus
+  events), twice: on the extension declaration and engine events of Defold 1.14.2 and on those of 1.12.4–1.14.1.
 - In the engine: run this project with `--config=test.exit=1`, exit code 0 means every request in `example/`
-  passed. Builds checked on Defold 1.12.4, 1.13.0 and 1.14.1 for Android and iOS.
+  passed, on headless Linux on Defold 1.14.1 and 1.14.2. Builds checked on Defold 1.12.4, 1.13.0, 1.14.1 and 1.14.2
+  for Android and iOS.
 
 ## License
 

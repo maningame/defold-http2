@@ -3,6 +3,9 @@
 // test.lua; this file is the glue they drive through the global `test` table.
 
 #include <dmsdk/sdk.h>
+#if defined(DM_DECLARE_EXTENSION_3)
+#include <dmsdk/engine/engine_event.h>
+#endif
 
 #include <stdarg.h>
 
@@ -203,6 +206,10 @@ static lua_State*    g_L = 0;
 static ConfigFile    g_Config;
 static ExtensionParams g_Params;
 
+#if defined(DM_DECLARE_EXTENSION_3)
+static TestExtension g_TestExtension;
+#endif
+
 static char* CopyField(lua_State* L, int table, const char* name, uint32_t* length)
 {
     lua_getfield(L, table, name);
@@ -287,6 +294,17 @@ static int Test_Initialize(lua_State* L)
         }
     }
 
+#if defined(DM_DECLARE_EXTENSION_3)
+    // A starting engine registers the extension first, sys.reboot included
+    g_TestExtension = TestExtension();
+
+    if (g_TestExtensionDesc.m_Register(&g_TestExtension) != EXTENSION_RESULT_OK)
+        return luaL_error(L, "register failed");
+
+    if (!g_TestExtension.m_Initialize || !g_TestExtension.m_Finalize || !g_TestExtension.m_Update || !g_TestExtension.m_OnEvent)
+        return luaL_error(L, "register left a callback unset");
+#endif
+
     g_TestExtension.m_Initialize(&g_Params);
     return 0;
 }
@@ -294,6 +312,11 @@ static int Test_Initialize(lua_State* L)
 static int Test_Finalize(lua_State* L)
 {
     g_TestExtension.m_Finalize(&g_Params);
+
+#if defined(DM_DECLARE_EXTENSION_3)
+    if (g_TestExtensionDesc.m_Unregister)
+        g_TestExtensionDesc.m_Unregister(&g_TestExtension);
+#endif
     return 0;
 }
 
@@ -303,11 +326,85 @@ static int Test_Update(lua_State* L)
     return 0;
 }
 
+// test.event(name): what the engine sends on "activate", "deactivate",
+// "minimize", "restore", "resize", "started" and "deleting". Defold 1.14.2 sends
+// a generic event; "custom" is an event of another extension with a window
+// payload, "truncated" and "empty" a window event of another size and without
+// data. 1.12.4-1.14.1 (HTTP2_TEST_LEGACY) sent none of these four
 static int Test_Event(lua_State* L)
 {
+    const char* name = luaL_checkstring(L, 1);
+
+#if defined(DM_DECLARE_EXTENSION_3)
+    if (strcmp(name, "started") == 0 || strcmp(name, "deleting") == 0)
+    {
+        EngineStateEvent state;
+        state.m_State = strcmp(name, "started") == 0 ? ENGINE_STATE_INITIALIZED : ENGINE_STATE_DELETE_BEGIN;
+        g_TestExtension.m_OnEvent(&g_Params, ENGINE_STATE_EVENT, &state, sizeof(state));
+        return 0;
+    }
+
+    EngineWindowEvent event = EngineWindowEvent();
+    dmhash_t event_id = ENGINE_WINDOW_EVENT;
+    const void* data = &event;
+    uint32_t data_size = sizeof(event);
+
+    if (strcmp(name, "activate") == 0)
+        event.m_Type = ENGINE_WINDOW_EVENT_FOCUS_GAINED;
+    else if (strcmp(name, "deactivate") == 0)
+        event.m_Type = ENGINE_WINDOW_EVENT_FOCUS_LOST;
+    else if (strcmp(name, "minimize") == 0)
+        event.m_Type = ENGINE_WINDOW_EVENT_MINIMIZED;
+    else if (strcmp(name, "restore") == 0)
+        event.m_Type = ENGINE_WINDOW_EVENT_RESTORED;
+    else if (strcmp(name, "resize") == 0)
+    {
+        event.m_Type = ENGINE_WINDOW_EVENT_RESIZED;
+        event.m_Data.m_Resized.m_Width = 1080;
+        event.m_Data.m_Resized.m_Height = 1920;
+    }
+    else if (strcmp(name, "custom") == 0)
+    {
+        event.m_Type = ENGINE_WINDOW_EVENT_FOCUS_LOST;
+        event_id = dmHashString64("http2_test_custom");
+    }
+    else if (strcmp(name, "truncated") == 0)
+    {
+        event.m_Type = ENGINE_WINDOW_EVENT_FOCUS_LOST;
+        data_size = sizeof(event) - 1;
+    }
+    else if (strcmp(name, "empty") == 0)
+    {
+        data = 0;
+        data_size = 0;
+    }
+    else
+        return luaL_error(L, "unknown event %s", name);
+
+    g_TestExtension.m_OnEvent(&g_Params, event_id, data, data_size);
+#else
     ExtensionEvent event;
-    event.m_Event = lua_toboolean(L, 1) ? EXTENSION_EVENT_ID_ACTIVATEAPP : EXTENSION_EVENT_ID_DEACTIVATEAPP;
+
+    if (strcmp(name, "activate") == 0)
+        event.m_Event = EXTENSION_EVENT_ID_ACTIVATEAPP;
+    else if (strcmp(name, "deactivate") == 0)
+        event.m_Event = EXTENSION_EVENT_ID_DEACTIVATEAPP;
+    else if (strcmp(name, "minimize") == 0)
+        event.m_Event = EXTENSION_EVENT_ID_ICONIFYAPP;
+    else if (strcmp(name, "restore") == 0)
+        event.m_Event = EXTENSION_EVENT_ID_DEICONIFYAPP;
+    else if (strcmp(name, "started") == 0)
+        event.m_Event = EXTENSION_EVENT_ID_ENGINE_INITIALIZED;
+    else if (strcmp(name, "deleting") == 0)
+        event.m_Event = EXTENSION_EVENT_ID_ENGINE_DELETE;
+    else if (strcmp(name, "resize") == 0 || strcmp(name, "custom") == 0 || strcmp(name, "truncated") == 0
+             || strcmp(name, "empty") == 0)
+        return 0;
+    else
+        return luaL_error(L, "unknown event %s", name);
+
     g_TestExtension.m_OnEvent(&g_Params, &event);
+#endif
     return 0;
 }
 

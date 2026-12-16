@@ -28,7 +28,7 @@
 В `game.project` → **Project → Dependencies**, затем **Project → Fetch Libraries**:
 
 ```ini
-https://github.com/maningame/defold-http2/archive/refs/tags/2.0.0.zip
+https://github.com/maningame/defold-http2/archive/refs/tags/2.0.1.zip
 ```
 
 ## Быстрый старт
@@ -121,10 +121,11 @@ end, { ["Content-Type"] = "application/json" }, json.encode({ a = 1 }), { timeou
 
 - `test/run-java-tests.sh`: Java-часть на JVM против MockWebServer, 17 случаев (POST не повторяется, срок всего
   запроса, виды ошибок, бинарные тела, HTTP/2) и сверка имён и сигнатур JNI из C++ со скомпилированными классами.
-- `test/run-native-tests.sh`: общий C++-слой на Lua 5.1 под ASan и UBSan, 17 случаев (доставка, владение коллбэками
-  через `sys.reboot`, 2000 ответов из 4 потоков, `options.path`, передача в `http.request`).
-- В движке: запустите проект с `--config=test.exit=1`, код выхода 0 значит, что все запросы `example/` прошли. Сборка
-  проверена на Defold 1.12.4, 1.13.0 и 1.14.1 для Android и iOS.
+- `test/run-native-tests.sh`: общий C++-слой на Lua 5.1 под ASan и UBSan, 18 случаев (доставка, владение коллбэками
+  через `sys.reboot`, 2000 ответов из 4 потоков, `options.path`, передача в `http.request`, фокус приложения), дважды:
+  на объявлении расширения и событиях движка из Defold 1.14.2 и на тех, что были в 1.12.4–1.14.1.
+- В движке: запустите проект с `--config=test.exit=1`, код выхода 0 значит, что все запросы `example/` прошли, на Linux
+  без окна — на Defold 1.14.1 и 1.14.2. Сборка проверена на Defold 1.12.4, 1.13.0, 1.14.1 и 1.14.2 для Android и iOS.
 
 ## Лицензия
 

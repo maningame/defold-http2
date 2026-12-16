@@ -10,6 +10,14 @@
 
 #include <dmsdk/sdk.h>
 
+// Defold 1.14.2 declares extensions through a register callback and sends one
+// generic engine event, and warns about the event callback of older versions.
+// 1.12.4-1.14.1 have neither. DM_DECLARE_EXTENSION_3 tells them apart
+#if defined(DM_DECLARE_EXTENSION_3)
+#define HTTP2_ENGINE_EVENTS 1
+#include <dmsdk/engine/engine_event.h>
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -630,6 +638,43 @@ static ExtensionResult OnUpdateHttp2Ext(ExtensionParams* params)
     return EXTENSION_RESULT_OK;
 }
 
+#if defined(HTTP2_ENGINE_EVENTS)
+// Window focus gained and lost are what older versions sent as ACTIVATEAPP
+// and DEACTIVATEAPP. Every other event, and a payload of another size, is ignored
+static void OnEventHttp2Ext(ExtensionParams* params, dmhash_t event_id, const void* data, uint32_t data_size)
+{
+    if (!g_Http2.m_IsNative || event_id != ENGINE_WINDOW_EVENT || !data || data_size != sizeof(EngineWindowEvent))
+    {
+        return;
+    }
+
+    EngineWindowEventType type = ((const EngineWindowEvent*)data)->m_Type;
+
+    if (type == ENGINE_WINDOW_EVENT_FOCUS_GAINED)
+    {
+        Http2Platform_OnActivate(true);
+    }
+    else if (type == ENGINE_WINDOW_EVENT_FOCUS_LOST)
+    {
+        Http2Platform_OnActivate(false);
+    }
+}
+
+// Called before AppInitialize on every engine start, sys.reboot included
+static ExtensionResult RegisterHttp2Ext(HExtension extension)
+{
+    ExtensionSetAppInitializeFn(extension, AppInitializeHttp2Ext);
+    ExtensionSetAppFinalizeFn(extension, AppFinalizeHttp2Ext);
+    ExtensionSetInitializeFn(extension, InitializeHttp2Ext);
+    ExtensionSetFinalizeFn(extension, FinalizeHttp2Ext);
+    ExtensionSetUpdateFn(extension, OnUpdateHttp2Ext);
+    ExtensionSetEventFn(extension, OnEventHttp2Ext);
+
+    return EXTENSION_RESULT_OK;
+}
+
+DM_DECLARE_EXTENSION(Http2Ext, RegisterHttp2Ext, 0)
+#else
 static void OnEventHttp2Ext(ExtensionParams* params, const ExtensionEvent* event)
 {
     if (!g_Http2.m_IsNative)
@@ -648,3 +693,4 @@ static void OnEventHttp2Ext(ExtensionParams* params, const ExtensionEvent* event
 }
 
 DM_DECLARE_EXTENSION(Http2Ext, LIB_NAME, AppInitializeHttp2Ext, AppFinalizeHttp2Ext, InitializeHttp2Ext, OnUpdateHttp2Ext, OnEventHttp2Ext, FinalizeHttp2Ext)
+#endif

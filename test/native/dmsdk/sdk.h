@@ -113,14 +113,24 @@ int32_t ConfigFileGetInt(HConfigFile config, const char* key, int32_t default_va
 float ConfigFileGetFloat(HConfigFile config, const char* key, float default_value);
 
 // ---- extension
+// Defold 1.14.2 by default: the three-argument declaration with a register
+// callback and one generic event callback. HTTP2_TEST_LEGACY stands for
+// 1.12.4-1.14.1: the eight-argument declaration and ExtensionEvent
 typedef enum ExtensionResult { EXTENSION_RESULT_OK = 0 } ExtensionResult;
+struct ExtensionAppParams { HConfigFile m_ConfigFile; };
+struct ExtensionParams { HConfigFile m_ConfigFile; void* m_ResourceFactory; lua_State* m_L; };
+
+#if defined(HTTP2_TEST_LEGACY)
+
 typedef enum ExtensionEventID
 {
     EXTENSION_EVENT_ID_ACTIVATEAPP,
     EXTENSION_EVENT_ID_DEACTIVATEAPP,
+    EXTENSION_EVENT_ID_ICONIFYAPP,
+    EXTENSION_EVENT_ID_DEICONIFYAPP,
+    EXTENSION_EVENT_ID_ENGINE_INITIALIZED,
+    EXTENSION_EVENT_ID_ENGINE_DELETE,
 } ExtensionEventID;
-struct ExtensionAppParams { HConfigFile m_ConfigFile; };
-struct ExtensionParams { HConfigFile m_ConfigFile; void* m_ResourceFactory; lua_State* m_L; };
 struct ExtensionEvent { ExtensionEventID m_Event; };
 
 struct TestExtension
@@ -136,6 +146,41 @@ extern TestExtension g_TestExtension;
 
 #define DM_DECLARE_EXTENSION(symbol, name, app_init, app_final, init, update, on_event, final) \
     TestExtension g_TestExtension = { app_init, app_final, init, update, on_event, final };
+
+#else
+
+struct TestExtension
+{
+    ExtensionResult (*m_AppInitialize)(ExtensionAppParams*);
+    ExtensionResult (*m_AppFinalize)(ExtensionAppParams*);
+    ExtensionResult (*m_Initialize)(ExtensionParams*);
+    ExtensionResult (*m_Update)(ExtensionParams*);
+    void (*m_OnEvent)(ExtensionParams*, dmhash_t, const void*, uint32_t);
+    ExtensionResult (*m_Finalize)(ExtensionParams*);
+};
+typedef TestExtension* HExtension;
+
+inline void ExtensionSetAppInitializeFn(HExtension e, ExtensionResult (*fn)(ExtensionAppParams*)) { e->m_AppInitialize = fn; }
+inline void ExtensionSetAppFinalizeFn(HExtension e, ExtensionResult (*fn)(ExtensionAppParams*)) { e->m_AppFinalize = fn; }
+inline void ExtensionSetInitializeFn(HExtension e, ExtensionResult (*fn)(ExtensionParams*)) { e->m_Initialize = fn; }
+inline void ExtensionSetFinalizeFn(HExtension e, ExtensionResult (*fn)(ExtensionParams*)) { e->m_Finalize = fn; }
+inline void ExtensionSetUpdateFn(HExtension e, ExtensionResult (*fn)(ExtensionParams*)) { e->m_Update = fn; }
+inline void ExtensionSetEventFn(HExtension e, void (*fn)(ExtensionParams*, dmhash_t, const void*, uint32_t)) { e->m_OnEvent = fn; }
+
+struct TestExtensionDesc
+{
+    ExtensionResult (*m_Register)(HExtension);
+    ExtensionResult (*m_Unregister)(HExtension);
+};
+extern TestExtensionDesc g_TestExtensionDesc;
+
+// The test registers the extension on every initialize, as the engine does on
+// every start, and drives it through g_TestExtension
+#define DM_DECLARE_EXTENSION_3(name, register_fn, unregister_fn) \
+    TestExtensionDesc g_TestExtensionDesc = { register_fn, unregister_fn };
+#define DM_DECLARE_EXTENSION(name, register_fn, unregister_fn) DM_DECLARE_EXTENSION_3(name, register_fn, unregister_fn)
+
+#endif
 
 // ---- dmScript
 namespace dmScript

@@ -244,11 +244,21 @@ case("log line: method, url without the query, status, protocol", function()
 end)
 
 case("app focus events reach the platform", function()
-	test.event(false)
-	test.event(true)
+	test.event("deactivate")
+	test.event("activate")
 	local events = test.counters().activate
 	eq(false, events[#events - 1], "deactivate")
 	eq(true, events[#events], "activate")
+end)
+
+case("other engine events leave the platform alone", function()
+	local before = #test.counters().activate
+
+	for _, name in ipairs({ "started", "minimize", "restore", "resize", "custom", "truncated", "empty", "deleting" }) do
+		test.event(name)
+	end
+
+	eq(before, #test.counters().activate, "activate calls")
 end)
 
 case("stress: 2000 results from 4 threads, each callback once", function()
@@ -311,6 +321,11 @@ case("without a native transport every call goes to http.request", function()
 	eq(5, forwarded[1].n, "argument count")
 	eq("body", forwarded[1][5], "body")
 	eq(0, #test.requests(), "platform untouched")
+
+	local events = #test.counters().activate
+	test.event("deactivate")
+	test.event("activate")
+	eq(events, #test.counters().activate, "focus events not passed on")
 
 	http = nil
 	local ok, err = pcall(http2.request, "https://example.com/", "GET", cb)

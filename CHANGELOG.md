@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.1 — 2026-12-16
+
+- Defold 1.14.2 no longer warns `Extension 'Http2' uses deprecated FExtensionOnEvent and ExtensionEvent`: on 1.14.2
+  and newer the extension is declared through a register callback and listens to the generic engine events. Window
+  focus lost and gained, the old `DEACTIVATEAPP` and `ACTIVATEAPP`, still time the background on Android and drop idle
+  connections after 10 s or more. Defold 1.12.4–1.14.1 keep the old declaration.
+
 ## 2.0.0 — 2026-12-08
 
 The API of `http.request`, a native transport on iOS, and the network behaviour fixed. Breaking: see Migrating from
