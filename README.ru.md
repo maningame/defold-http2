@@ -28,7 +28,7 @@
 В `game.project` → **Project → Dependencies**, затем **Project → Fetch Libraries**:
 
 ```ini
-https://github.com/maningame/defold-http2/archive/refs/tags/2.0.1.zip
+https://github.com/maningame/defold-http2/archive/refs/tags/2.0.2.zip
 ```
 
 ## Быстрый старт
@@ -81,7 +81,7 @@ end, { ["Content-Type"] = "application/json" }, json.encode({ a = 1 }), { timeou
 | `url` | конечный адрес после редиректов |
 | `range_start`, `range_end`, `document_size` | из `Content-Range`, иначе всё тело |
 | `error` | текст ошибки, только при сбое |
-| `error_kind` | только при сбое: `dns`, `connect`, `timeout`, `ssl`, `io`, `canceled`, `invalid_request`, `file` |
+| `error_kind` | только при сбое: `dns`, `connect`, `timeout`, `ssl`, `io`, `canceled`, `invalid_request`, `file`, `memory` |
 | `sent` | `false`, если запрос не дошёл до сети: повторять безопасно |
 | `protocol` | `h2`, `http/1.1`, `h3` (iOS) |
 
@@ -108,6 +108,10 @@ end, { ["Content-Type"] = "application/json" }, json.encode({ a = 1 }), { timeou
   Движковый клиент их не замечает.
 - **Коллбэк принадлежит скрипту.** Если экземпляр скрипта удалён до ответа, коллбэк не вызывается, как у `http.request`.
 - После `sys.reboot` запросы прежнего Lua-состояния отменяются, их результаты отбрасываются; пул соединений живёт дальше.
+- **Тело, которому не хватило памяти, — сбой, а не падение.** Движок зовёт обновление расширения вне защищённого
+  вызова, поэтому ответ передаётся в Lua внутри `lua_cpcall`. Если Lua не хватило памяти на тело, коллбэк получает
+  `status = 0`, `error_kind = "memory"` и размер тела в `error`, как при обрыве связи; движковый клиент здесь закрыл бы
+  приложение.
 
 ## Переход с 1.x
 
@@ -121,8 +125,8 @@ end, { ["Content-Type"] = "application/json" }, json.encode({ a = 1 }), { timeou
 
 - `test/run-java-tests.sh`: Java-часть на JVM против MockWebServer, 17 случаев (POST не повторяется, срок всего
   запроса, виды ошибок, бинарные тела, HTTP/2) и сверка имён и сигнатур JNI из C++ со скомпилированными классами.
-- `test/run-native-tests.sh`: общий C++-слой на Lua 5.1 под ASan и UBSan, 18 случаев (доставка, владение коллбэками
-  через `sys.reboot`, 2000 ответов из 4 потоков, `options.path`, передача в `http.request`, фокус приложения), дважды:
+- `test/run-native-tests.sh`: общий C++-слой на Lua 5.1 под ASan и UBSan, 21 случай (доставка, владение коллбэками
+  через `sys.reboot`, 2000 ответов из 4 потоков, `options.path`, передача в `http.request`, фокус приложения, тело сверх памяти Lua), дважды:
   на объявлении расширения и событиях движка из Defold 1.14.2 и на тех, что были в 1.12.4–1.14.1.
 - В движке: запустите проект с `--config=test.exit=1`, код выхода 0 значит, что все запросы `example/` прошли, на Linux
   без окна — на Defold 1.14.1 и 1.14.2. Сборка проверена на Defold 1.12.4, 1.13.0, 1.14.1 и 1.14.2 для Android и iOS.

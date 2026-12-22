@@ -23,7 +23,7 @@
       desc: Response callback function(self, id, response). The response has the http.request
             fields status, response (or path), headers (lower case names), url, range_start,
             range_end, document_size, plus error and error_kind on failure, sent and protocol.
-            error_kind is one of dns, connect, timeout, ssl, io, canceled, invalid_request, file.
+            error_kind is one of dns, connect, timeout, ssl, io, canceled, invalid_request, file, memory.
             sent is false when the request never reached the network, so repeating it is safe.
 
     - name: headers

@@ -28,7 +28,7 @@ struct Http2Result
     uint32_t    m_HeadersLength;
     char*       m_Url;              // final url
     char*       m_Error;            // 0 on success
-    char*       m_ErrorKind;        // 0 on success: dns, connect, timeout, ssl, io, canceled, invalid_request
+    char*       m_ErrorKind;        // 0 on success: dns, connect, timeout, ssl, io, canceled, invalid_request, memory
     char*       m_Protocol;         // "h2", "http/1.1", 0 without a response
     bool        m_Sent;             // the request started going out to the server
 };

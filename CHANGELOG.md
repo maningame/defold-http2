@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.2 — 2026-12-22
+
+- A response body that does not fit into the Lua memory no longer exits the app. The engine runs the extension update
+  outside a protected call, and a Lua error there, "not enough memory" above all, reached the panic handler: on a
+  32-bit Android phone with 2 GB the app closed at a large API response. The response now goes to Lua inside
+  `lua_cpcall`; when memory runs out, garbage is collected and the callback gets a failure like a broken connection:
+  `status = 0`, `error_kind = "memory"`, the body size in `error`, `sent` as it was. The current script instance is
+  restored after such an error.
+- Android: a body the native side could not copy comes as `error_kind = "memory"` instead of `io`.
+
 ## 2.0.1 — 2026-12-16
 
 - Defold 1.14.2 no longer warns `Extension 'Http2' uses deprecated FExtensionOnEvent and ExtensionEvent`: on 1.14.2

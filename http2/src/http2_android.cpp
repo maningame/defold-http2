@@ -146,7 +146,7 @@ static void JNICALL NativeResult(JNIEnv* env, jclass, jlong id, jint status, jby
     {
         Http2_FreeResult(&result);
         result.m_Error = Http2_StrDup("Out of memory");
-        result.m_ErrorKind = Http2_StrDup("io");
+        result.m_ErrorKind = Http2_StrDup("memory");
         result.m_Sent = true;
     }
 

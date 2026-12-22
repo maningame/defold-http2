@@ -162,6 +162,64 @@ case("deleted script: callback not called, released", function()
 	eq(before, test.live_callbacks(), "released")
 end)
 
+case("body over the Lua memory: a failure like a broken connection, no Lua error", function()
+	local before = test.live_callbacks()
+	http2.request("https://example.com/big?token=secret", "POST", collect("big"), nil, "x")
+	local id = test.requests()[1].id
+
+	test.deliver(id, {
+		status = 200,
+		body = string.rep("x", 1024 * 1024),
+		headers = { { "content-type", "application/json" } },
+		url = "https://example.com/big",
+		protocol = "h2",
+		sent = true,
+	})
+	-- Lua keeps one copy of equal strings: while the source string lives, the
+	-- body is pushed without an allocation
+	collectgarbage("collect")
+	test.update_limited(256 * 1024)
+
+	local list = take_responses()
+	eq(1, #list, "callback called once")
+	local response = list[1].response
+	eq(0, response.status, "status")
+	eq("", response.response, "no body")
+	eq("memory", response.error_kind, "kind")
+	eq("Not enough memory for the response, 1048576 bytes", response.error, "error")
+	eq(true, response.sent, "sent")
+	eq("https://example.com/big", response.url, "url")
+	eq(nil, response.protocol, "no protocol")
+	eq(nil, next(response.headers), "no headers")
+	eq(false, test.instance(), "instance restored")
+	eq(before, test.live_callbacks(), "callback released")
+	assert(test.logs():find("not enough memory for the response of", 1, true), "logged")
+end)
+
+case("no memory even for the failure: nothing raised, callback released", function()
+	local before = test.live_callbacks()
+	http2.request("https://example.com/none", "GET", collect("none"))
+	test.deliver(test.requests()[1].id, { status = 200, body = "small", sent = true })
+	test.update_limited(1)
+
+	eq(0, #take_responses(), "not called")
+	eq(false, test.instance(), "instance restored")
+	eq(before, test.live_callbacks(), "callback released")
+	assert(test.logs():find("failed to call the callback", 1, true), "logged")
+end)
+
+case("callback runs as its script instance, the previous one comes back", function()
+	local seen
+	http2.request("https://example.com/i", "GET", function(self)
+		seen = test.instance() == self
+	end)
+	test.deliver(test.requests()[1].id, { status = 200, body = "ok", sent = true })
+	test.update()
+
+	eq(true, seen, "self is current in the callback")
+	eq(false, test.instance(), "instance restored")
+end)
+
 case("path: body saved for status 200 only, through a temp file", function()
 	local path = os.tmpname()
 	os.remove(path)

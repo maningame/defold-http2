@@ -199,6 +199,8 @@ namespace dmScript
     LuaCallbackInfo* CreateCallback(lua_State* L, int index);
     bool IsCallbackValid(LuaCallbackInfo* callback);
     lua_State* GetCallbackLuaContext(LuaCallbackInfo* callback);
+    void GetInstance(lua_State* L);
+    void SetInstance(lua_State* L);
     bool SetupCallback(LuaCallbackInfo* callback);
     void TeardownCallback(LuaCallbackInfo* callback);
     void DestroyCallback(LuaCallbackInfo* callback);

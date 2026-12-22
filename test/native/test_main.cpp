@@ -90,15 +90,36 @@ namespace dmScript
         return callback->m_L;
     }
 
+    // The current script instance. main sets it to false, so the key exists and
+    // switching it never allocates
+    void GetInstance(lua_State* L)
+    {
+        lua_getfield(L, LUA_REGISTRYINDEX, "test_instance");
+    }
+
+    void SetInstance(lua_State* L)
+    {
+        lua_setfield(L, LUA_REGISTRYINDEX, "test_instance");
+    }
+
+    // Like the engine: leaves the old instance and the context (nil here) under
+    // the function and self, and makes self the current instance
     bool SetupCallback(LuaCallbackInfo* callback)
     {
-        lua_rawgeti(callback->m_L, LUA_REGISTRYINDEX, callback->m_FunctionRef);
-        lua_rawgeti(callback->m_L, LUA_REGISTRYINDEX, callback->m_SelfRef);
+        lua_State* L = callback->m_L;
+        GetInstance(L);
+        lua_pushnil(L);
+        lua_rawgeti(L, LUA_REGISTRYINDEX, callback->m_FunctionRef);
+        lua_rawgeti(L, LUA_REGISTRYINDEX, callback->m_SelfRef);
+        lua_pushvalue(L, -1);
+        SetInstance(L);
         return true;
     }
 
-    void TeardownCallback(LuaCallbackInfo*)
+    void TeardownCallback(LuaCallbackInfo* callback)
     {
+        lua_pop(callback->m_L, 1);
+        SetInstance(callback->m_L);
     }
 
     void DestroyCallback(LuaCallbackInfo* callback)
@@ -324,6 +345,43 @@ static int Test_Update(lua_State* L)
 {
     g_TestExtension.m_Update(&g_Params);
     return 0;
+}
+
+// Lua allocations that grow a block above the limit fail, like a device out of
+// memory. 0 is no limit
+static size_t g_AllocLimit = 0;
+
+static void* TestAlloc(void*, void* ptr, size_t old_size, size_t new_size)
+{
+    if (new_size == 0)
+    {
+        free(ptr);
+        return 0;
+    }
+
+    if (g_AllocLimit != 0 && new_size > old_size && new_size > g_AllocLimit)
+    {
+        return 0;
+    }
+
+    return realloc(ptr, new_size);
+}
+
+// test.update_limited(limit): update with the Lua memory limited. The call must
+// not raise: the engine runs the extension update outside any protected call
+static int Test_UpdateLimited(lua_State* L)
+{
+    size_t limit = (size_t)luaL_checkinteger(L, 1);
+    g_AllocLimit = limit;
+    g_TestExtension.m_Update(&g_Params);
+    g_AllocLimit = 0;
+    return 0;
+}
+
+static int Test_Instance(lua_State* L)
+{
+    dmScript::GetInstance(L);
+    return 1;
 }
 
 // test.event(name): what the engine sends on "activate", "deactivate",
@@ -559,6 +617,8 @@ static const luaL_Reg TEST_FUNCTIONS[] = {
     {"initialize", Test_Initialize},
     {"finalize", Test_Finalize},
     {"update", Test_Update},
+    {"update_limited", Test_UpdateLimited},
+    {"instance", Test_Instance},
     {"event", Test_Event},
     {"requests", Test_Requests},
     {"deliver", Test_Deliver},
@@ -578,8 +638,10 @@ int main(int argc, char** argv)
         return 2;
     }
 
-    g_L = luaL_newstate();
+    g_L = lua_newstate(TestAlloc, 0);
     luaL_openlibs(g_L);
+    lua_pushboolean(g_L, 0);
+    dmScript::SetInstance(g_L);
     luaL_register(g_L, "test", TEST_FUNCTIONS);
     lua_pop(g_L, 1);
 

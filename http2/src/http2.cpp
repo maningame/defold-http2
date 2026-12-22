@@ -485,6 +485,77 @@ static void FreeDelivery(Http2Delivery* delivery)
     delivery->m_Label = 0;
 }
 
+struct Http2Call
+{
+    Http2Call()
+    : m_Callback(0)
+    , m_Delivery(0)
+    , m_IsCollect(false)
+    , m_IsSetupFailed(false)
+    {
+    }
+
+    dmScript::LuaCallbackInfo* m_Callback;
+    const Http2Delivery*       m_Delivery;
+    bool                       m_IsCollect;     // the previous try ran out of memory: collect garbage first
+    bool                       m_IsSetupFailed;
+};
+
+// Runs under lua_cpcall. The extension update has no protected call above it:
+// a Lua error here, "not enough memory" for a large body above all, would
+// reach the panic handler, and the app would exit
+static int Http2_CallProtected(lua_State* L)
+{
+    Http2Call* call = (Http2Call*)lua_touserdata(L, 1);
+    lua_pop(L, 1);
+
+    if (call->m_IsCollect)
+    {
+        lua_gc(L, LUA_GCCOLLECT, 0);
+    }
+
+    if (!dmScript::SetupCallback(call->m_Callback))
+    {
+        call->m_IsSetupFailed = true;
+        return 0;
+    }
+
+    static const dmhash_t HTTP_RESPONSE = dmHashString64("http_response");
+
+    dmScript::PushHash(L, HTTP_RESPONSE);
+    PushResponse(L, call->m_Delivery);
+    dmScript::PCall(L, 3, 0);
+    dmScript::TeardownCallback(call->m_Callback);
+
+    return 0;
+}
+
+// Makes the instance saved at index current again, the saved copy stays
+static void RestoreInstance(lua_State* L, int index)
+{
+    lua_pushvalue(L, index);
+    dmScript::SetInstance(L);
+}
+
+// A body that did not fit into the Lua memory becomes a failure without a
+// response, like a broken connection: the game gets its callback and may repeat
+static void ToMemoryFailure(Http2Result* result)
+{
+    char error[80];
+    snprintf(error, sizeof(error), "Not enough memory for the response, %u bytes", result->m_BodyLength);
+
+    char* url = result->m_Url;
+    bool is_sent = result->m_Sent;
+
+    result->m_Url = 0;
+    Http2_FreeResult(result);
+
+    result->m_Url = url;
+    result->m_Error = Http2_StrDup(error);
+    result->m_ErrorKind = Http2_StrDup("memory");
+    result->m_Sent = is_sent;
+}
+
 static void Http2_OnDelivery(Http2Delivery* delivery, void*)
 {
     dmScript::LuaCallbackInfo* callback = delivery->m_Callback;
@@ -512,26 +583,43 @@ static void Http2_OnDelivery(Http2Delivery* delivery, void*)
     lua_State* L = dmScript::GetCallbackLuaContext(callback);
     int top = lua_gettop(L);
 
-    if (!dmScript::SetupCallback(callback))
+    // The current script instance: an error between SetupCallback and
+    // TeardownCallback would leave the instance of the callback current
+    dmScript::GetInstance(L);
+
+    Http2Call call;
+    call.m_Callback = callback;
+    call.m_Delivery = delivery;
+
+    int error = lua_cpcall(L, Http2_CallProtected, &call);
+
+    if (error == LUA_ERRMEM)
     {
-        dmLogWarning("http2: failed to set up the callback");
-        dmScript::DestroyCallback(callback);
-        FreeDelivery(delivery);
-        lua_settop(L, top);
-        return;
+        lua_pop(L, 1);
+        RestoreInstance(L, top + 1);
+        dmLogError("http2: not enough memory for the response of %s, %u bytes",
+                   delivery->m_Label != 0 ? delivery->m_Label : "a request", delivery->m_Result.m_BodyLength);
+
+        ToMemoryFailure(&delivery->m_Result);
+        call.m_IsCollect = true;
+        call.m_IsSetupFailed = false;
+        error = lua_cpcall(L, Http2_CallProtected, &call);
     }
 
-    static const dmhash_t HTTP_RESPONSE = dmHashString64("http_response");
+    if (error != 0)
+    {
+        dmLogError("http2: failed to call the callback: %s", lua_isstring(L, -1) ? lua_tostring(L, -1) : "?");
+        lua_pop(L, 1);
+        RestoreInstance(L, top + 1);
+    }
+    else if (call.m_IsSetupFailed)
+    {
+        dmLogWarning("http2: failed to set up the callback");
+    }
 
-    dmScript::PushHash(L, HTTP_RESPONSE);
-    PushResponse(L, delivery);
-    dmScript::PCall(L, 3, 0);
-
-    dmScript::TeardownCallback(callback);
+    lua_settop(L, top);
     dmScript::DestroyCallback(callback);
     FreeDelivery(delivery);
-
-    assert(top == lua_gettop(L));
 }
 
 // Used while the lua state is still alive (extension finalize)
