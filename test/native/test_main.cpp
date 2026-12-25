@@ -170,6 +170,9 @@ struct RecordedRequest
     std::string m_Headers;
     std::string m_Body;
     uint32_t    m_TimeoutMs;
+    std::string m_TempPath;
+    uint64_t    m_MaxResponseSize;
+    bool        m_IsProgress;
 };
 
 static std::vector<RecordedRequest> g_Requests;
@@ -198,6 +201,9 @@ void Http2Platform_Request(const Http2PlatformRequest* request)
     if (request->m_Body)
         r.m_Body.assign(request->m_Body, request->m_BodyLength);
     r.m_TimeoutMs = request->m_TimeoutMs;
+    r.m_TempPath = request->m_TempPath ? request->m_TempPath : "";
+    r.m_MaxResponseSize = request->m_MaxResponseSize;
+    r.m_IsProgress = request->m_IsProgress;
     g_Requests.push_back(r);
 
     // A request the platform cannot build is reported re-entrantly, like
@@ -255,7 +261,7 @@ static ExtensionParams g_Params;
 static TestExtension g_TestExtension;
 #endif
 
-static char* CopyField(lua_State* L, int table, const char* name, uint32_t* length)
+static char* CopyField(lua_State* L, int table, const char* name, uint64_t* length)
 {
     lua_getfield(L, table, name);
     char* copy = 0;
@@ -269,7 +275,7 @@ static char* CopyField(lua_State* L, int table, const char* name, uint32_t* leng
         copy[size] = '\0';
 
         if (length)
-            *length = (uint32_t)size;
+            *length = size;
     }
 
     lua_pop(L, 1);
@@ -288,6 +294,7 @@ static Http2Result ResultFromTable(lua_State* L, int table)
 
     result.m_Body = CopyField(L, table, "body", &result.m_BodyLength);
     result.m_Url = CopyField(L, table, "url", 0);
+    result.m_TempPath = CopyField(L, table, "temp_path", 0);
     result.m_Error = CopyField(L, table, "error", 0);
     result.m_ErrorKind = CopyField(L, table, "error_kind", 0);
     result.m_Protocol = CopyField(L, table, "protocol", 0);
@@ -536,6 +543,12 @@ static int Test_Requests(lua_State* L)
         lua_setfield(L, -2, "body");
         lua_pushnumber(L, r.m_TimeoutMs);
         lua_setfield(L, -2, "timeout_ms");
+        lua_pushstring(L, r.m_TempPath.c_str());
+        lua_setfield(L, -2, "temp_path");
+        lua_pushnumber(L, (lua_Number)r.m_MaxResponseSize);
+        lua_setfield(L, -2, "max_response_size");
+        lua_pushboolean(L, r.m_IsProgress);
+        lua_setfield(L, -2, "is_progress");
 
         lua_newtable(L);
         size_t offset = 0;
@@ -576,6 +589,21 @@ static int Test_Deliver(lua_State* L)
     return 0;
 }
 
+// test.progress(id, sent, received, total), from another thread
+static int Test_Progress(lua_State* L)
+{
+    uint64_t id = (uint64_t)luaL_checknumber(L, 1);
+    Http2Progress progress;
+    progress.m_Sent = (int64_t)luaL_checknumber(L, 2);
+    progress.m_Received = (int64_t)luaL_checknumber(L, 3);
+    progress.m_Total = (int64_t)luaL_checknumber(L, 4);
+
+    std::thread thread([id, progress]() { Http2_ReportProgress(id, &progress); });
+    thread.join();
+
+    return 0;
+}
+
 // Delivers a result for every id from several threads at once
 static int Test_Stress(lua_State* L)
 {
@@ -598,6 +626,8 @@ static int Test_Stress(lua_State* L)
         threads.push_back(std::thread([t, thread_count, &ids, &finished]() {
             for (size_t i = t; i < ids.size(); i += thread_count)
             {
+                Http2Progress progress = { 0, 1, 2 };
+                Http2_ReportProgress(ids[i], &progress);
                 Http2Result result;
                 result.m_Status = 200;
                 result.m_Body = Http2_StrDup("ok");
@@ -677,6 +707,7 @@ static const luaL_Reg TEST_FUNCTIONS[] = {
     {"event", Test_Event},
     {"requests", Test_Requests},
     {"deliver", Test_Deliver},
+    {"progress", Test_Progress},
     {"stress", Test_Stress},
     {"live_callbacks", Test_LiveCallbacks},
     {"invalidate_all", Test_InvalidateAll},

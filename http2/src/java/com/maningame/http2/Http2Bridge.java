@@ -1,21 +1,28 @@
 package com.maningame.http2;
 
 /**
- * JNI entry point. The native side registers nativeResult with RegisterNatives
+ * JNI entry point. The native side registers the native methods with RegisterNatives
  * and creates the client once per process through create().
  */
 public final class Http2Bridge {
     private Http2Bridge() {
     }
 
-    static native void nativeResult(long id, int status, byte[] body, byte[] headers, byte[] url,
-                                    byte[] error, String errorKind, boolean sent, String protocol);
+    static native void nativeResult(long id, int status, byte[] body, long bodyLength, byte[] headers, byte[] url,
+                                    byte[] error, String errorKind, boolean sent, String protocol, byte[] tempPath);
+
+    static native void nativeProgress(long id, long sent, long received, long total);
 
     private static final Http2.Sink NATIVE_SINK = new Http2.Sink() {
         @Override
-        public void onResult(long id, int status, byte[] body, byte[] headers, byte[] url,
-                             byte[] error, String errorKind, boolean sent, String protocol) {
-            nativeResult(id, status, body, headers, url, error, errorKind, sent, protocol);
+        public void onResult(long id, int status, byte[] body, long bodyLength, byte[] headers, byte[] url,
+                             byte[] error, String errorKind, boolean sent, String protocol, byte[] tempPath) {
+            nativeResult(id, status, body, bodyLength, headers, url, error, errorKind, sent, protocol, tempPath);
+        }
+
+        @Override
+        public void onProgress(long id, long sent, long received, long total) {
+            nativeProgress(id, sent, received, total);
         }
     };
 

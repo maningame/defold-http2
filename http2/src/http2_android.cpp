@@ -141,13 +141,17 @@ static jbyteArray NewBytes(JNIEnv* env, const char* data, uint32_t length)
 // Http2Bridge.nativeResult, called on an OkHttp thread (or on the main thread
 // for a request that could not be built)
 static void JNICALL NativeResult(JNIEnv* env, jclass, jlong id, jint status, jbyteArray body,
-                                 jbyteArray headers, jbyteArray url, jbyteArray error,
-                                 jstring error_kind, jboolean sent, jstring protocol)
+                                 jlong body_length, jbyteArray headers, jbyteArray url, jbyteArray error,
+                                 jstring error_kind, jboolean sent, jstring protocol, jbyteArray temp_path)
 {
     Http2Result result;
 
     result.m_Status = status;
-    result.m_Body = CopyBytes(env, body, &result.m_BodyLength);
+    // The temporary file is owned by the result from the first line on, so that
+    // every way out deletes it
+    result.m_TempPath = CopyBytes(env, temp_path, 0);
+    result.m_Body = CopyBytes(env, body, 0);
+    result.m_BodyLength = (uint64_t)body_length;
     result.m_Headers = CopyBytes(env, headers, &result.m_HeadersLength);
     result.m_Url = CopyBytes(env, url, 0);
     result.m_Error = CopyBytes(env, error, 0);
@@ -165,6 +169,17 @@ static void JNICALL NativeResult(JNIEnv* env, jclass, jlong id, jint status, jby
     }
 
     Http2_DeliverResult((uint64_t)id, &result);
+}
+
+// Http2Bridge.nativeProgress, called on an OkHttp thread
+static void JNICALL NativeProgress(JNIEnv* env, jclass, jlong id, jlong sent, jlong received, jlong total)
+{
+    Http2Progress progress;
+    progress.m_Sent = sent;
+    progress.m_Received = received;
+    progress.m_Total = total;
+
+    Http2_ReportProgress((uint64_t)id, &progress);
 }
 
 static void DeliverError(uint64_t id, const char* error, const char* kind, bool is_sent)
@@ -198,14 +213,19 @@ static bool InitializeJava(JNIEnv* env, const Http2Settings* s)
 
     // Registered explicitly instead of by the exported symbol name: works with
     // any symbol visibility and survives class renaming checks
-    JNINativeMethod native_method;
-    native_method.name = (char*)"nativeResult";
-    native_method.signature = (char*)"(JI[B[B[B[BLjava/lang/String;ZLjava/lang/String;)V";
-    native_method.fnPtr = (void*)NativeResult;
+    JNINativeMethod native_methods[2];
+    native_methods[0].name = (char*)"nativeResult";
+    native_methods[0].signature = (char*)"(JI[BJ[B[B[BLjava/lang/String;ZLjava/lang/String;[B)V";
+    native_methods[0].fnPtr = (void*)NativeResult;
+    native_methods[1].name = (char*)"nativeProgress";
+    native_methods[1].signature = (char*)"(JJJJ)V";
+    native_methods[1].fnPtr = (void*)NativeProgress;
 
-    if (env->RegisterNatives(bridge, &native_method, 1) != JNI_OK || CheckJavaException(env))
+    jint registered = env->RegisterNatives(bridge, native_methods, 2);
+
+    if (CheckJavaException(env) || registered != JNI_OK)
     {
-        dmLogError("http2: failed to register Http2Bridge.nativeResult");
+        dmLogError("http2: failed to register the native methods of Http2Bridge");
         env->DeleteLocalRef(bridge);
         return false;
     }
@@ -238,7 +258,7 @@ static bool InitializeJava(JNIEnv* env, const Http2Settings* s)
 
     // Each lookup clears its exception before the next jni call
     jclass http2_class = env->GetObjectClass(http2);
-    jmethodID request = GetMethod(env, http2_class, "request", "(J[B[B[B[BJ)V");
+    jmethodID request = GetMethod(env, http2_class, "request", "(J[B[B[B[BJ[BJZ)V");
     jmethodID cancel = GetMethod(env, http2_class, "cancel", "(J)Z");
     jmethodID cancel_all = GetMethod(env, http2_class, "cancelAll", "()V");
     jmethodID evict_idle = GetMethod(env, http2_class, "evictIdle", "()V");
@@ -304,17 +324,22 @@ void Http2Platform_Request(const Http2PlatformRequest* request)
     jbyteArray headers = NewBytes(env, request->m_Headers, request->m_HeadersLength);
     jbyteArray body = request->m_BodyLength > 0 ? NewBytes(env, request->m_Body, request->m_BodyLength) : 0;
 
+    jbyteArray temp_path = request->m_TempPath != 0
+        ? NewBytes(env, request->m_TempPath, (uint32_t)strlen(request->m_TempPath)) : 0;
+
     bool is_converted = url != 0
         && method != 0
         && (request->m_Headers == 0 || headers != 0)
-        && (request->m_BodyLength == 0 || body != 0);
+        && (request->m_BodyLength == 0 || body != 0)
+        && (request->m_TempPath == 0 || temp_path != 0);
 
     if (is_converted)
     {
         // Http2.request reports bad input and failures as a result. An
         // exception here is out of memory; whether the call has started is unknown
         env->CallVoidMethod(g_Android.m_Http2, g_Android.m_Request, (jlong)request->m_Id,
-                            url, method, headers, body, (jlong)request->m_TimeoutMs);
+                            url, method, headers, body, (jlong)request->m_TimeoutMs, temp_path,
+                            (jlong)request->m_MaxResponseSize, (jboolean)(request->m_IsProgress ? JNI_TRUE : JNI_FALSE));
 
         if (CheckJavaException(env))
         {
@@ -330,6 +355,7 @@ void Http2Platform_Request(const Http2PlatformRequest* request)
     if (method) env->DeleteLocalRef(method);
     if (headers) env->DeleteLocalRef(headers);
     if (body) env->DeleteLocalRef(body);
+    if (temp_path) env->DeleteLocalRef(temp_path);
 }
 
 Http2CancelResult Http2Platform_Cancel(uint64_t id)

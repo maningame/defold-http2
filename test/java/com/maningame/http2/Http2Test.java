@@ -30,6 +30,8 @@ public final class Http2Test {
         long id;
         int status;
         byte[] body;
+        long bodyLength;
+        String tempPath;
         Map<String, String> headers = new HashMap<>();
         String url;
         String error;
@@ -39,12 +41,20 @@ public final class Http2Test {
     }
 
     static final class CollectingSink implements Http2.Sink {
+        final List<long[]> progress = java.util.Collections.synchronizedList(new ArrayList<>());
         final LinkedBlockingQueue<Result> results = new LinkedBlockingQueue<>();
 
         @Override
-        public void onResult(long id, int status, byte[] body, byte[] headers, byte[] url,
-                             byte[] error, String errorKind, boolean sent, String protocol) {
+        public void onProgress(long id, long sent, long received, long total) {
+            progress.add(new long[] { id, sent, received, total });
+        }
+
+        @Override
+        public void onResult(long id, int status, byte[] body, long bodyLength, byte[] headers, byte[] url,
+                             byte[] error, String errorKind, boolean sent, String protocol, byte[] tempPath) {
             Result r = new Result();
+            r.bodyLength = bodyLength;
+            r.tempPath = (tempPath != null) ? new String(tempPath, StandardCharsets.UTF_8) : null;
             r.id = id;
             r.status = status;
             r.body = body;
@@ -141,6 +151,15 @@ public final class Http2Test {
 
     static final Protocol[] PROTOCOLS = { Protocol.HTTP_1_1, Protocol.H2_PRIOR_KNOWLEDGE };
 
+    // A body without Content-Length
+    static MockResponse unsized(Protocol protocol, byte[] data) {
+        Buffer buffer = new Buffer().write(data);
+
+        return protocol == Protocol.HTTP_1_1
+            ? new MockResponse.Builder().chunkedBody(buffer, 7000).build()
+            : new MockResponse.Builder().body(buffer).removeHeader("Content-Length").build();
+    }
+
     static MockResponse ok(String body) {
         return new MockResponse.Builder().body(body).build();
     }
@@ -149,7 +168,17 @@ public final class Http2Test {
         void run() throws Exception;
     }
 
+    // "i/n": run every n-th case starting with i, so that the script can run
+    // the parts at the same time
+    static int part = 0;
+    static int parts = 1;
+    static int index = 0;
+
     static void test(String name, Case body) throws Exception {
+        if (index++ % parts != part) {
+            return;
+        }
+
         long start = System.nanoTime();
         body.run();
         passed++;
@@ -157,6 +186,11 @@ public final class Http2Test {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length > 0) {
+            part = Integer.parseInt(args[0].split("/")[0]);
+            parts = Integer.parseInt(args[0].split("/")[1]);
+        }
+
         // Canceled calls are part of the tests, the mock server logs each as a warning
         java.util.logging.Logger.getLogger("").setLevel(java.util.logging.Level.OFF);
 
@@ -164,7 +198,7 @@ public final class Http2Test {
             try (MockWebServer s = server()) {
                 s.enqueue(ok("hello"));
                 CollectingSink sink = new CollectingSink();
-                new Http2(fastConfig(), sink).request(7, utf8(s.url("/a?b=1").toString()), utf8("GET"), null, null, 0);
+                new Http2(fastConfig(), sink).request(7, utf8(s.url("/a?b=1").toString()), utf8("GET"), null, null, 0, null, 0, false);
                 Result r = sink.take();
 
                 checkEq(7L, r.id, "id");
@@ -186,7 +220,7 @@ public final class Http2Test {
                     .addHeader("Set-Cookie", "b=2")
                     .build());
                 CollectingSink sink = new CollectingSink();
-                new Http2(fastConfig(), sink).request(1, utf8(s.url("/").toString()), utf8("GET"), null, null, 0);
+                new Http2(fastConfig(), sink).request(1, utf8(s.url("/").toString()), utf8("GET"), null, null, 0, null, 0, false);
                 Result r = sink.take();
 
                 checkEq("1", r.headers.get("x-track"), "x-track");
@@ -206,7 +240,7 @@ public final class Http2Test {
                 s.enqueue(new MockResponse.Builder().body(new Buffer().write(payload)).build());
                 CollectingSink sink = new CollectingSink();
                 new Http2(fastConfig(), sink).request(1, utf8(s.url("/").toString()), utf8("POST"),
-                                                      headers("Content-Type", "application/octet-stream"), payload, 0);
+                                                      headers("Content-Type", "application/octet-stream"), payload, 0, null, 0, false);
                 Result r = sink.take();
                 RecordedRequest request = s.takeRequest();
 
@@ -223,11 +257,11 @@ public final class Http2Test {
                 Http2 http = new Http2(fastConfig(), sink);
 
                 http.request(1, utf8(s.url("/").toString()), utf8("POST"),
-                             headers("Content-Type", "application/json"), utf8("{\"a\":1}"), 0);
+                             headers("Content-Type", "application/json"), utf8("{\"a\":1}"), 0, null, 0, false);
                 sink.take();
                 checkEq("application/json", s.takeRequest().getHeaders().get("Content-Type"), "json type");
 
-                http.request(2, utf8(s.url("/").toString()), utf8("POST"), null, utf8("a=1"), 0);
+                http.request(2, utf8(s.url("/").toString()), utf8("POST"), null, utf8("a=1"), 0, null, 0, false);
                 sink.take();
                 checkEq(null, s.takeRequest().getHeaders().get("Content-Type"), "no type");
             }
@@ -241,15 +275,15 @@ public final class Http2Test {
                 CollectingSink sink = new CollectingSink();
                 Http2 http = new Http2(fastConfig(), sink);
 
-                http.request(1, utf8(s.url("/").toString()), utf8("HEAD"), null, null, 0);
+                http.request(1, utf8(s.url("/").toString()), utf8("HEAD"), null, null, 0, null, 0, false);
                 checkEq(200, sink.take().status, "HEAD status");
                 checkEq("HEAD", s.takeRequest().getMethod(), "HEAD method");
 
-                http.request(2, utf8(s.url("/").toString()), utf8("DELETE"), null, null, 0);
+                http.request(2, utf8(s.url("/").toString()), utf8("DELETE"), null, null, 0, null, 0, false);
                 checkEq(200, sink.take().status, "DELETE status");
                 checkEq("DELETE", s.takeRequest().getMethod(), "DELETE method");
 
-                http.request(3, utf8(s.url("/").toString()), utf8("POST"), null, null, 0);
+                http.request(3, utf8(s.url("/").toString()), utf8("POST"), null, null, 0, null, 0, false);
                 checkEq(200, sink.take().status, "POST status");
                 checkEq(0L, s.takeRequest().getBodySize(), "POST empty body");
             }
@@ -259,17 +293,17 @@ public final class Http2Test {
             CollectingSink sink = new CollectingSink();
             Http2 http = new Http2(fastConfig(), sink);
 
-            http.request(1, utf8("not a url"), utf8("GET"), null, null, 0);
+            http.request(1, utf8("not a url"), utf8("GET"), null, null, 0, null, 0, false);
             Result r = sink.take();
             checkEq(0, r.status, "bad url status");
             checkEq(Http2.ERROR_INVALID_REQUEST, r.errorKind, "bad url kind");
             check(!r.sent, "bad url not sent");
             check(r.error != null && !r.error.isEmpty(), "bad url error text");
 
-            http.request(2, utf8("http://127.0.0.1/"), utf8("GET"), null, utf8("body"), 0);
+            http.request(2, utf8("http://127.0.0.1/"), utf8("GET"), null, utf8("body"), 0, null, 0, false);
             checkEq(Http2.ERROR_INVALID_REQUEST, sink.take().errorKind, "GET with body kind");
 
-            http.request(3, utf8("http://127.0.0.1/"), utf8("GET"), headers("Bad Name", "x"), null, 0);
+            http.request(3, utf8("http://127.0.0.1/"), utf8("GET"), headers("Bad Name", "x"), null, 0, null, 0, false);
             checkEq(Http2.ERROR_INVALID_REQUEST, sink.take().errorKind, "bad header name kind");
         });
 
@@ -278,7 +312,7 @@ public final class Http2Test {
                 s.enqueue(ok("ok"));
                 CollectingSink sink = new CollectingSink();
                 new Http2(fastConfig(), sink).request(1, utf8(s.url("/").toString()), utf8("GET"),
-                                                      headers("X-Name", "Ёжик"), null, 0);
+                                                      headers("X-Name", "Ёжик"), null, 0, null, 0, false);
                 checkEq(200, sink.take().status, "status");
                 checkEq("Ёжик", s.takeRequest().getHeaders().get("X-Name"), "header value");
             }
@@ -293,10 +327,10 @@ public final class Http2Test {
                 CollectingSink sink = new CollectingSink();
                 Http2 http = new Http2(fastConfig(), sink);
 
-                http.request(1, utf8(s.url("/warmup").toString()), utf8("GET"), null, null, 0);
+                http.request(1, utf8(s.url("/warmup").toString()), utf8("GET"), null, null, 0, null, 0, false);
                 checkEq(200, sink.take().status, "warmup");
 
-                http.request(2, utf8(s.url("/purchase").toString()), utf8("POST"), null, utf8("price=1"), 0);
+                http.request(2, utf8(s.url("/purchase").toString()), utf8("POST"), null, utf8("price=1"), 0, null, 0, false);
                 Result r = sink.take();
                 Thread.sleep(300);
 
@@ -316,10 +350,10 @@ public final class Http2Test {
                 CollectingSink sink = new CollectingSink();
                 Http2 http = new Http2(fastConfig(), sink);
 
-                http.request(1, utf8(s.url("/warmup").toString()), utf8("GET"), null, null, 0);
+                http.request(1, utf8(s.url("/warmup").toString()), utf8("GET"), null, null, 0, null, 0, false);
                 sink.take();
 
-                http.request(2, utf8(s.url("/section").toString()), utf8("GET"), null, null, 0);
+                http.request(2, utf8(s.url("/section").toString()), utf8("GET"), null, null, 0, null, 0, false);
                 Result r = sink.take();
 
                 checkEq(200, r.status, "status");
@@ -334,7 +368,7 @@ public final class Http2Test {
                     .throttleBody(1, 1, TimeUnit.SECONDS).build());
                 CollectingSink sink = new CollectingSink();
                 long start = System.nanoTime();
-                new Http2(fastConfig(), sink).request(1, utf8(s.url("/").toString()), utf8("GET"), null, null, 2000);
+                new Http2(fastConfig(), sink).request(1, utf8(s.url("/").toString()), utf8("GET"), null, null, 2000, null, 0, false);
                 Result r = sink.take();
                 double elapsed = (System.nanoTime() - start) / 1e9;
 
@@ -347,7 +381,7 @@ public final class Http2Test {
 
         test("DNS failure: kind dns, not sent", () -> {
             CollectingSink sink = new CollectingSink();
-            new Http2(fastConfig(), sink).request(1, utf8("https://no-such-host.invalid/"), utf8("POST"), null, utf8("x"), 0);
+            new Http2(fastConfig(), sink).request(1, utf8("https://no-such-host.invalid/"), utf8("POST"), null, utf8("x"), 0, null, 0, false);
             Result r = sink.take();
 
             checkEq(0, r.status, "status");
@@ -363,7 +397,7 @@ public final class Http2Test {
             }
 
             CollectingSink sink = new CollectingSink();
-            new Http2(fastConfig(), sink).request(1, utf8("http://127.0.0.1:" + port + "/"), utf8("POST"), null, utf8("x"), 0);
+            new Http2(fastConfig(), sink).request(1, utf8("http://127.0.0.1:" + port + "/"), utf8("POST"), null, utf8("x"), 0, null, 0, false);
             Result r = sink.take();
 
             checkEq(Http2.ERROR_CONNECT, r.errorKind, "kind");
@@ -388,7 +422,7 @@ public final class Http2Test {
 
                 CollectingSink sink = new CollectingSink();
                 new Http2(fastConfig(), sink, new OkHttpClient.Builder().dns(dns))
-                    .request(1, utf8("http://multi.test:" + port + "/"), utf8("POST"), null, utf8("x"), 0);
+                    .request(1, utf8("http://multi.test:" + port + "/"), utf8("POST"), null, utf8("x"), 0, null, 0, false);
                 Result r = sink.take();
 
                 checkEq(200, r.status, "status");
@@ -402,7 +436,7 @@ public final class Http2Test {
                 CollectingSink sink = new CollectingSink();
                 Http2 http = new Http2(fastConfig(), sink);
 
-                http.request(1, utf8(s.url("/").toString()), utf8("GET"), null, null, 0);
+                http.request(1, utf8(s.url("/").toString()), utf8("GET"), null, null, 0, null, 0, false);
                 Thread.sleep(300);
                 http.cancelAll();
                 Result r = sink.take();
@@ -417,7 +451,7 @@ public final class Http2Test {
                 s.enqueue(new MockResponse.Builder().code(302).addHeader("Location", "/final").build());
                 s.enqueue(ok("final"));
                 CollectingSink sink = new CollectingSink();
-                new Http2(fastConfig(), sink).request(1, utf8(s.url("/start").toString()), utf8("GET"), null, null, 0);
+                new Http2(fastConfig(), sink).request(1, utf8(s.url("/start").toString()), utf8("GET"), null, null, 0, null, 0, false);
                 Result r = sink.take();
 
                 checkEq(200, r.status, "status");
@@ -432,7 +466,7 @@ public final class Http2Test {
                 s.enqueue(new MockResponse.Builder().body("h2").addHeader("X-Track", "0").build());
                 CollectingSink sink = new CollectingSink();
                 new Http2(fastConfig(), sink, new OkHttpClient.Builder().protocols(Arrays.asList(Protocol.H2_PRIOR_KNOWLEDGE)))
-                    .request(1, utf8(s.url("/").toString()), utf8("POST"), null, utf8("x"), 0);
+                    .request(1, utf8(s.url("/").toString()), utf8("POST"), null, utf8("x"), 0, null, 0, false);
                 Result r = sink.take();
 
                 checkEq(200, r.status, "status");
@@ -448,10 +482,10 @@ public final class Http2Test {
                 CollectingSink sink = new CollectingSink();
                 Http2 http = new Http2(fastConfig(), sink);
 
-                http.request(1, utf8(s.url("/").toString()), utf8("GET"), null, null, 0);
+                http.request(1, utf8(s.url("/").toString()), utf8("GET"), null, null, 0, null, 0, false);
                 sink.take();
                 http.evictIdle();
-                http.request(2, utf8(s.url("/").toString()), utf8("GET"), null, null, 0);
+                http.request(2, utf8(s.url("/").toString()), utf8("GET"), null, null, 0, null, 0, false);
                 sink.take();
 
                 s.takeRequest();
@@ -467,7 +501,7 @@ public final class Http2Test {
                         s.enqueue(ok(""));
                         CollectingSink sink = new CollectingSink();
                         byte[] body = Http2.requiresBody(method) ? utf8("x") : null;
-                        client(p, 16, sink).request(1, utf8(s.url("/a").toString()), utf8(method), null, body, 0);
+                        client(p, 16, sink).request(1, utf8(s.url("/a").toString()), utf8(method), null, body, 0, null, 0, false);
                         Result r = sink.take();
                         boolean isGet = "GET".equals(method);
 
@@ -490,7 +524,7 @@ public final class Http2Test {
                         s.enqueue(new MockResponse.Builder().code(code).addHeader("Retry-After", "0").build());
                         s.enqueue(ok(""));
                         CollectingSink sink = new CollectingSink();
-                        client(p, 16, sink).request(1, utf8(s.url("/a").toString()), utf8("POST"), null, utf8("x"), 0);
+                        client(p, 16, sink).request(1, utf8(s.url("/a").toString()), utf8("POST"), null, utf8("x"), 0, null, 0, false);
 
                         checkEq(code, sink.take().status, p + " status");
                         checkEq(1, s.getRequestCount(), p + " " + code + " requests");
@@ -507,7 +541,7 @@ public final class Http2Test {
                         s.enqueue(new MockResponse.Builder().code(503).addHeader("Retry-After", "0").build());
                         s.enqueue(ok("third"));
                         CollectingSink sink = new CollectingSink();
-                        client(p, 16, sink).request(1, utf8(s.url("/a").toString()), utf8("POST"), null, utf8("x"), 0);
+                        client(p, 16, sink).request(1, utf8(s.url("/a").toString()), utf8("POST"), null, utf8("x"), 0, null, 0, false);
 
                         checkEq(503, sink.take().status, p + " " + code + " status");
                         checkEq(Arrays.asList("POST /a", (code < 307 ? "GET" : "POST") + " /b"), received(s),
@@ -528,7 +562,7 @@ public final class Http2Test {
                 try (MockWebServer s = server()) {
                     s.enqueue(new MockResponse.Builder().code(307).addHeader("Location", target).build());
                     CollectingSink sink = new CollectingSink();
-                    new Http2(fastConfig(), sink).request(1, utf8(s.url("/").toString()), utf8("POST"), null, utf8("x"), 0);
+                    new Http2(fastConfig(), sink).request(1, utf8(s.url("/").toString()), utf8("POST"), null, utf8("x"), 0, null, 0, false);
                     Result r = sink.take();
 
                     checkEq(target.contains("invalid") ? Http2.ERROR_DNS : Http2.ERROR_CONNECT, r.errorKind, "kind");
@@ -544,8 +578,8 @@ public final class Http2Test {
                     s.enqueue(ok("second"));
                     CollectingSink sink = new CollectingSink();
                     Http2 http = client(p, 1, sink);
-                    http.request(1, utf8(s.url("/first").toString()), utf8("GET"), null, null, 0);
-                    http.request(2, utf8(s.url("/second").toString()), utf8("POST"), null, utf8("x"), 100);
+                    http.request(1, utf8(s.url("/first").toString()), utf8("GET"), null, null, 0, null, 0, false);
+                    http.request(2, utf8(s.url("/second").toString()), utf8("POST"), null, utf8("x"), 100, null, 0, false);
 
                     checkEq(200, sink.take().status, "first");
                     Result r = sink.take();
@@ -562,8 +596,8 @@ public final class Http2Test {
                 s.enqueue(ok("second"));
                 CollectingSink sink = new CollectingSink();
                 Http2 http = client(Protocol.HTTP_1_1, 1, sink);
-                http.request(1, utf8(s.url("/first").toString()), utf8("GET"), null, null, 0);
-                http.request(2, utf8(s.url("/second").toString()), utf8("POST"), null, utf8("x"), 0);
+                http.request(1, utf8(s.url("/first").toString()), utf8("GET"), null, null, 0, null, 0, false);
+                http.request(2, utf8(s.url("/second").toString()), utf8("POST"), null, utf8("x"), 0, null, 0, false);
 
                 checkEq(false, http.cancel(2), "sent");
                 checkEq(false, http.cancel(2), "sent, canceled again");
@@ -587,7 +621,7 @@ public final class Http2Test {
                     return Arrays.asList(InetAddress.getByName("127.0.0.1"));
                 };
                 Http2 http = new Http2(fastConfig(), sink, new OkHttpClient.Builder().dns(dns));
-                http.request(1, utf8("http://slow.test:" + s.getPort() + "/"), utf8("POST"), null, utf8("x"), 0);
+                http.request(1, utf8("http://slow.test:" + s.getPort() + "/"), utf8("POST"), null, utf8("x"), 0, null, 0, false);
                 Thread.sleep(100);
                 long start = System.nanoTime();
                 checkEq(false, http.cancel(1), "sent");
@@ -603,9 +637,9 @@ public final class Http2Test {
                 CollectingSink sink = new CollectingSink();
                 Http2 http = new Http2(fastConfig(), sink);
                 http.request(1, utf8("http://127.0.0.1:" + silent.getLocalPort() + "/"), utf8("POST"), null,
-                             new byte[16 << 20], 0);
+                             new byte[16 << 20], 0, null, 0, false);
                 s.enqueue(new MockResponse.Builder().body("0123456789").throttleBody(1, 1, TimeUnit.SECONDS).build());
-                http.request(2, utf8(s.url("/").toString()), utf8("GET"), null, null, 0);
+                http.request(2, utf8(s.url("/").toString()), utf8("GET"), null, null, 0, null, 0, false);
                 Thread.sleep(300);
 
                 for (int id = 1; id <= 2; id++) {
@@ -634,7 +668,7 @@ public final class Http2Test {
                     int count = 1500;
 
                     for (int id = 1; id <= count; id++) {
-                        http.request(id, utf8(s.url("/" + id).toString()), utf8("POST"), null, utf8("x"), 0);
+                        http.request(id, utf8(s.url("/" + id).toString()), utf8("POST"), null, utf8("x"), 0, null, 0, false);
                         int victim = Math.max(1, id - random.nextInt(12));
 
                         if (!http.cancel(victim)) {
@@ -671,21 +705,211 @@ public final class Http2Test {
                 throw new SecurityException("missing INTERNET permission");
             };
             Http2 http = new Http2(fastConfig(), sink, new OkHttpClient.Builder().dns(dns));
-            http.request(1, utf8("http://a.test/"), utf8("GET"), null, null, 0);
+            http.request(1, utf8("http://a.test/"), utf8("GET"), null, null, 0, null, 0, false);
             Result r = sink.take();
             checkEq(Http2.ERROR_IO, r.errorKind, "kind");
             check(r.error.contains("INTERNET"), r.error);
             check(!r.sent, "not sent");
 
             memory[0] = new OutOfMemoryError("Java heap space");
-            http.request(2, utf8("http://a.test/"), utf8("GET"), null, null, 0);
+            http.request(2, utf8("http://a.test/"), utf8("GET"), null, null, 0, null, 0, false);
             checkEq(Http2.ERROR_MEMORY, sink.take().errorKind, "out of memory kind");
             Thread.sleep(100);
             checkEq(0, uncaught.size(), "uncaught exceptions");
             Thread.setDefaultUncaughtExceptionHandler(null);
         });
 
-        System.out.println(passed + " tests passed");
+        test("body in memory: known and unknown length, HEAD, broken off", () -> {
+            for (Protocol p : PROTOCOLS) {
+                try (MockWebServer s = server(p)) {
+                    byte[] data = new byte[300_000];
+                    new java.util.Random(1).nextBytes(data);
+                    CollectingSink sink = new CollectingSink();
+                    Http2 http = client(p, 16, sink);
+
+                    s.enqueue(new MockResponse.Builder().body(new Buffer().write(data)).build());
+                    s.enqueue(unsized(p, data));
+                    s.enqueue(new MockResponse.Builder().addHeader("Content-Length", "300000").build());
+
+                    for (String method : new String[] { "GET", "GET", "HEAD" }) {
+                        http.request(1, utf8(s.url("/").toString()), utf8(method), null, null, 0, null, 0, false);
+                        Result r = sink.take();
+                        checkEq(200, r.status, p + " " + method + " " + r.error);
+                        check(Arrays.equals("HEAD".equals(method) ? new byte[0] : data, r.body), p + " " + method + " body");
+                        checkEq((long) r.body.length, r.bodyLength, "length");
+                    }
+
+                    s.enqueue(new MockResponse.Builder().body(new Buffer().write(data))
+                        .onResponseBody(new SocketEffect.CloseSocket()).build());
+                    http.request(2, utf8(s.url("/").toString()), utf8("GET"), null, null, 0, null, 0, false);
+                    Result r = sink.take();
+                    checkEq(0, r.status, p + " broken off");
+                    checkEq(Http2.ERROR_IO, r.errorKind, p + " broken off kind");
+                    check(sink.progress.isEmpty(), "no progress unless asked for");
+                }
+            }
+        });
+
+        test("path: the body of a 200 goes to the temp file, nothing is left after a failure", () -> {
+            java.io.File dir = java.nio.file.Files.createTempDirectory("http2").toFile();
+            java.io.File temp = new java.io.File(dir, "Файл.zip._http2tmp-b-1");
+            byte[] tempPath = utf8(temp.getPath());
+
+            for (Protocol p : PROTOCOLS) {
+                try (MockWebServer s = server(p)) {
+                    byte[] data = new byte[1_000_000];
+                    new java.util.Random(1).nextBytes(data);
+                    CollectingSink sink = new CollectingSink();
+                    Http2 http = client(p, 16, sink);
+                    byte[] url = utf8(s.url("/").toString());
+
+                    // Left by a killed app, by another request of this run, by another target
+                    java.io.File stale = new java.io.File(dir, "Файл.zip._http2tmp-a-7");
+                    java.io.File sibling = new java.io.File(dir, "Файл.zip._http2tmp-b-2");
+                    java.io.File other = new java.io.File(dir, "other.zip._http2tmp-a-7");
+                    check(stale.createNewFile() && sibling.createNewFile() && other.createNewFile(), "files");
+
+                    s.enqueue(new MockResponse.Builder().body(new Buffer().write(data)).build());
+                    http.request(1, url, utf8("GET"), null, null, 0, tempPath, 0, false);
+                    Result r = sink.take();
+                    checkEq(200, r.status, p + " status " + r.error);
+                    checkEq(null, r.body, "no body in memory");
+                    checkEq((long) data.length, r.bodyLength, "length");
+                    checkEq(temp.getPath(), r.tempPath, "temp path");
+                    check(Arrays.equals(data, java.nio.file.Files.readAllBytes(temp.toPath())), "file content");
+                    check(!stale.exists() && sibling.exists() && other.exists(), "only the stale file is deleted");
+                    check(temp.delete() && sibling.delete() && other.delete(), "cleanup");
+
+                    s.enqueue(new MockResponse.Builder().code(404).body("not found").build());
+                    http.request(2, url, utf8("GET"), null, null, 0, tempPath, 0, false);
+                    r = sink.take();
+                    checkEq(404, r.status, "404");
+                    checkEq(null, r.tempPath, "no file for 404");
+                    checkEq(null, r.errorKind, "404 is not a failure");
+                    checkEq(9L, r.bodyLength, "404 length");
+
+                    s.enqueue(new MockResponse.Builder().body(new Buffer().write(data))
+                        .onResponseBody(new SocketEffect.CloseSocket()).build());
+                    http.request(3, url, utf8("GET"), null, null, 0, tempPath, 0, false);
+                    checkEq(Http2.ERROR_IO, sink.take().errorKind, "broken off");
+
+                    s.enqueue(new MockResponse.Builder().body(new Buffer().write(data))
+                        .throttleBody(100_000, 200, TimeUnit.MILLISECONDS).build());
+                    http.request(4, url, utf8("GET"), null, null, 0, tempPath, 0, false);
+                    Thread.sleep(400);
+                    check(temp.length() > 0 && temp.length() < data.length, "written while loading: " + temp.length());
+                    http.cancel(4);
+                    checkEq(Http2.ERROR_CANCELED, sink.take().errorKind, "canceled");
+
+                    s.enqueue(new MockResponse.Builder().body(new Buffer().write(data)).build());
+                    http.request(5, url, utf8("GET"), null, null, 0, utf8(dir.getPath() + "/none/x"), 0, false);
+                    r = sink.take();
+                    checkEq(Http2.ERROR_FILE, r.errorKind, "no such directory");
+                    checkEq(200, r.status, "the status stays");
+
+                    if (new java.io.File("/dev/full").exists()) {
+                        s.enqueue(new MockResponse.Builder().body(new Buffer().write(data)).build());
+                        java.nio.file.Files.createSymbolicLink(temp.toPath(), java.nio.file.Paths.get("/dev/full"));
+                        http.request(6, url, utf8("GET"), null, null, 0, tempPath, 0, false);
+                        checkEq(Http2.ERROR_FILE, sink.take().errorKind, "disk full");
+                    }
+
+                    checkEq(0, dir.list().length, "files left: " + Arrays.toString(dir.list()));
+                }
+            }
+
+            dir.delete();
+        });
+
+        test("max_response_size: Content-Length, chunked, gzip, file", () -> {
+            Buffer gzip = new Buffer();
+
+            try (okio.BufferedSink out = okio.Okio.buffer(new okio.GzipSink(gzip))) {
+                out.write(new byte[1_000_000]);
+            }
+
+            check(gzip.size() < 10_000, "a small body on the wire");
+            java.io.File temp = java.io.File.createTempFile("http2", ".tmp");
+
+            for (Protocol p : PROTOCOLS) {
+                try (MockWebServer s = server(p)) {
+                    CollectingSink sink = new CollectingSink();
+                    Http2 http = client(p, 16, sink);
+
+                    for (int kind = 0; kind < 4; kind++) {
+                        for (long limit : new long[] { 10_000, 1_000_000 }) {
+                            MockResponse.Builder response = new MockResponse.Builder();
+
+                            if (kind == 1) {
+                                s.enqueue(unsized(p, new byte[1_000_000]));
+                            } else if (kind == 2) {
+                                response.body(gzip.clone()).addHeader("Content-Encoding", "gzip");
+                            } else {
+                                response.body(new Buffer().write(new byte[1_000_000]));
+                            }
+
+                            if (kind != 1) {
+                                s.enqueue(response.build());
+                            }
+
+                            http.request(1, utf8(s.url("/").toString()), utf8("GET"), null, null, 0,
+                                         (kind == 3) ? utf8(temp.getPath()) : null, limit, false);
+                            Result r = sink.take();
+                            String name = p + " kind " + kind + " limit " + limit;
+
+                            if (limit == 10_000) {
+                                checkEq(Http2.ERROR_TOO_LARGE, r.errorKind, name);
+                                checkEq(0, r.status, name);
+                                check(r.sent, name);
+                            } else {
+                                checkEq(200, r.status, name + " " + r.error);
+                                checkEq(1_000_000L, r.bodyLength, name);
+                            }
+                        }
+                    }
+                }
+            }
+
+            temp.delete();
+        });
+
+        test("progress: download, unknown length, upload, throttled, last is complete", () -> {
+            for (Protocol p : PROTOCOLS) {
+                try (MockWebServer s = server(p)) {
+                    int size = 5 << 20;
+                    CollectingSink sink = new CollectingSink();
+                    Http2 http = client(p, 16, sink);
+                    byte[] url = utf8(s.url("/").toString());
+
+                    for (int kind = 0; kind < 3; kind++) {
+                        s.enqueue(kind == 0 ? new MockResponse.Builder().body(new Buffer().write(new byte[size])).build()
+                            : kind == 1 ? unsized(p, new byte[size])
+                            : ok(""));
+                        long start = System.nanoTime();
+                        http.request(kind, url, utf8(kind == 2 ? "POST" : "GET"), null, kind == 2 ? new byte[size] : null,
+                                     0, null, 0, true);
+                        checkEq(200, sink.take().status, "status");
+                        long reports = 3 + (System.nanoTime() - start) / 30_000_000L;
+                        List<long[]> list = new ArrayList<>(sink.progress);
+                        sink.progress.clear();
+                        check(!list.isEmpty() && list.size() <= reports, p + " " + list.size() + " reports");
+                        long previous = -1;
+                        int column = kind == 2 ? 1 : 2;
+
+                        for (long[] report : list) {
+                            check(report[column] >= previous, "grows");
+                            check(report[3 - column] == 0, "one direction");
+                            checkEq(kind == 1 ? -1L : (long) size, report[3], p + " total " + kind);
+                            previous = report[column];
+                        }
+
+                        checkEq((long) size, previous, "the last report is complete");
+                    }
+                }
+            }
+        });
+
+        System.out.println((parts > 1 ? "part " + (part + 1) + ": " : "") + passed + " tests passed");
         System.exit(0);
     }
 }

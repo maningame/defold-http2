@@ -28,7 +28,7 @@
 В `game.project` → **Project → Dependencies**, затем **Project → Fetch Libraries**:
 
 ```ini
-https://github.com/maningame/defold-http2/archive/refs/tags/2.0.3.zip
+https://github.com/maningame/defold-http2/archive/refs/tags/2.1.0.zip
 ```
 
 ## Быстрый старт
@@ -68,6 +68,7 @@ end, { ["Content-Type"] = "application/json" }, json.encode({ a = 1 }), { timeou
 | Вызов | Что делает |
 |---|---|
 | `http2.request(url, method, callback, [headers], [post_data], [options])` | То же, что [`http.request`](https://defold.com/ref/stable/http/); вызывает `callback(self, id, response)` один раз |
+| `http2.cancel(id)` | Отменяет запрос по числу, которое вернул `http2.request`. `true`, если запрос ещё шёл |
 | `http2.backend` | Транспорт: `"okhttp"`, `"nsurlsession"` или `"http"` |
 
 В ответе поля `http.request` и ещё три:
@@ -81,7 +82,7 @@ end, { ["Content-Type"] = "application/json" }, json.encode({ a = 1 }), { timeou
 | `url` | конечный адрес после редиректов |
 | `range_start`, `range_end`, `document_size` | из `Content-Range`, иначе всё тело |
 | `error` | текст ошибки, только при сбое |
-| `error_kind` | только при сбое: `dns`, `connect`, `timeout`, `ssl`, `io`, `canceled`, `invalid_request`, `file`, `memory` |
+| `error_kind` | только при сбое: `dns`, `connect`, `timeout`, `ssl`, `io`, `canceled`, `invalid_request`, `file`, `memory`, `too_large` |
 | `sent` | `false`, только если не ушла ни одна попытка и ни один редирект запроса: повторять безопасно. Если уверенности нет, тоже `true` |
 | `protocol` | `h2`, `http/1.1`, `h3` (iOS) |
 
@@ -90,9 +91,41 @@ end, { ["Content-Type"] = "application/json" }, json.encode({ a = 1 }), { timeou
 | Опция | |
 |---|---|
 | `timeout` | срок **всего** запроса в секундах с момента вызова: очередь, DNS, соединение, отправка и чтение. По умолчанию `network.http_timeout` (0 — без срока) |
-| `path` | сохранить тело в файл через временный файл, только при статусе 200 |
-| `report_progress`, `proxy` | запрос уходит в `http.request`, который их умеет |
+| `path` | писать тело сразу в файл, только при статусе 200 |
+| `max_response_size` | предел тела в байтах **после распаковки**, больше — сбой `too_large`. По умолчанию предела нет |
+| `report_progress` | звать коллбэк и с прогрессом |
+| `proxy` | запрос уходит в `http.request`, который это умеет |
 | `ignore_cache`, `chunked_transfer` | не действуют: HTTP-кеша нет, кодировку выбирает транспорт |
+
+Отмена, файлы и прогресс вместе:
+
+```lua
+local id = http2.request(url, "GET", function(self, _, response)
+  if response.bytes_total then
+    -- Прогресс: bytes_sent, bytes_received, bytes_total; -1, если длина неизвестна
+    if response.bytes_total > 0 then
+      set_bar(response.bytes_received / response.bytes_total)
+    end
+    return
+  end
+
+  print(response.status, response.error_kind, response.path)
+end, nil, nil, { path = path, report_progress = true, timeout = 0, max_response_size = 100 * 1024 * 1024 })
+
+http2.cancel(id)
+```
+
+- **Отмена.** Коллбэк приходит один раз, в одном из следующих кадров, а не из `cancel`: `status = 0`,
+  `error_kind = "canceled"`. Неизвестный, завершённый и уже отменённый запрос дают `false`; если ответ уже пришёл, но ещё
+  не доставлен, коллбэк получит ответ. Отмена не отзывает запрос с сервера: дошёл ли он, говорит `sent`. Когда вызов ушёл
+  в `http.request`, `http2.request` номера не возвращает, а `http2.cancel(nil)` ничего не делает.
+- **Файл.** Тело пишется вне главного потока во временный файл рядом с целевым и в памяти не держится. Целевой файл
+  заменяется целиком и только в случае успеха; при сбое, отмене и таймауте прежний остаётся. Временный файл удаляется, а
+  если приложение убили посреди загрузки — при следующей загрузке в тот же путь. Если записать не удалось, приходит
+  `error_kind = "file"`, а `status` остаётся ответом сервера.
+- **Прогресс** приходит не чаще раза в кадр, последний — перед ответом. При сжатом ответе длина неизвестна.
+- **Большая загрузка** не уложится в `network.http_timeout`: задайте ей свой `timeout` или 0. Молчащее соединение всё
+  равно оборвёт `read_timeout`.
 
 Подсказки редактора: `http2/api/http2.script_api`. Все вызовы на одном экране: `example/`.
 
@@ -104,7 +137,7 @@ end, { ["Content-Type"] = "application/json" }, json.encode({ a = 1 }), { timeou
   может повторить методы, которые HTTP считает идемпотентными, в том числе PUT и DELETE
   ([Apple QA1941](https://developer.apple.com/library/archive/qa/qa1941/_index.html)). Что сервер выполнит действие
   ровно один раз, не обещает ни один клиент: для покупок и подобного нужен ключ идемпотентности.
-- **Редиректы выполняются**, в отличие от `http.request`. 301, 302 и 303 превращают POST в GET; 307 и 308 отправляют его
+- **Редиректы выполняются**, в отличие от движкового `http.request`. 301, 302 и 303 превращают POST в GET; 307 и 308 отправляют его
   вместе с телом по новому адресу: об этом просит сам сервер.
 - **Заголовки уходят и по редиректу на чужой хост.** На Android при этом убирается только `Authorization`, а токен в
   своём заголовке дойдёт до нового хоста. Перенаправляйте только туда, чему доверяете.
@@ -132,12 +165,14 @@ end, { ["Content-Type"] = "application/json" }, json.encode({ a = 1 }), { timeou
 
 ## Тесты
 
-- `test/run-java-tests.sh`: Java-часть на JVM против MockWebServer, 27 случаев (POST не повторяется, редиректы,
+- `test/run-java-tests.sh`: Java-часть на JVM против MockWebServer, 31 случай (POST не повторяется, редиректы,
   сроки, отмена на каждом этапе, виды ошибок, бинарные тела; HTTP/1.1 и HTTP/2) и сверка имён и сигнатур JNI из C++ со скомпилированными классами.
-- `test/run-native-tests.sh`: общий C++-слой на Lua 5.1 под ASan и UBSan, 26 случаев (доставка, таймауты, владение коллбэками
-  через `sys.reboot`, 2000 ответов из 4 потоков, `options.path`, передача в `http.request`, фокус приложения, тело сверх памяти Lua), дважды:
+- `test/run-native-tests.sh`: общий C++-слой на Lua 5.1 под ASan и UBSan, 29 случаев (доставка, таймауты, отмена, прогресс, владение коллбэками
+  через `sys.reboot`, 2000 ответов из 4 потоков, `options.path`, передача в `http.request`, фокус приложения, тело сверх памяти Lua), дважды и ещё раз под ThreadSanitizer:
   на объявлении расширения и событиях движка из Defold 1.14.2 и на тех, что были в 1.12.4–1.14.1.
-- Транспорт iOS собирается к каждому выпуску, но на устройстве ещё не запускался.
+- `test/run-jni-tests.sh`: слой JNI и OkHttp на обычной Java под `-Xcheck:jni`, 11 случаев против локального сервера.
+- `test/run-apple-tests.sh`: те же случаи для транспорта iOS, запускаются вручную на Mac, где `NSURLSession` тот же.
+  Ещё не запускались: транспорт iOS собирается к каждому выпуску, но ни на macOS, ни на устройстве не проверен.
 - В движке: запустите проект с `--config=test.exit=1`, код выхода 0 значит, что все запросы `example/` прошли, на Linux
   без окна — на Defold 1.14.1 и 1.14.2. Сборка проверена на Defold 1.12.4, 1.13.0, 1.14.1 и 1.14.2 для Android и iOS.
 

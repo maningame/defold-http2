@@ -8,7 +8,13 @@ local DEADLINE = 60
 local function check(self, name, url, method, headers, body, options, verify)
 	self.pending = self.pending + 1
 
-	http2.request(url, method, function(_, _, response)
+	return http2.request(url, method, function(_, _, response)
+		-- With report_progress the same callback also gets the progress
+		if response.bytes_total then
+			self.progress = response
+			return
+		end
+
 		local is_ok, result = pcall(verify, response)
 		is_ok = is_ok and result ~= false
 
@@ -33,6 +39,7 @@ function init(self)
 	self.passed = 0
 	self.failed = 0
 	self.pending = 0
+	self.progress = nil
 	self.started_at = socket.gettime()
 
 	check(self, "GET", BASE_URL .. "/get?x=1", "GET", nil, nil, nil, function(r)
@@ -65,6 +72,21 @@ function init(self)
 
 	check(self, "DNS failure is not sent", "https://no-such-host.invalid/", "POST", nil, "x", nil, function(r)
 		return r.status == 0 and (r.sent == false or not is_native())
+	end)
+
+	local id = check(self, "cancel", BASE_URL .. "/delay/3", "GET", nil, nil, nil, function(r)
+		return r.error_kind == "canceled" or not is_native()
+	end)
+
+	-- nil without a native transport: cancel(nil) does nothing
+	http2.cancel(id)
+
+	check(self, "max_response_size", BASE_URL .. "/bytes/20000", "GET", nil, nil, { max_response_size = 10000 }, function(r)
+		return r.error_kind == "too_large" or not is_native()
+	end)
+
+	check(self, "report_progress", BASE_URL .. "/bytes/50000", "GET", nil, nil, { report_progress = true }, function(r)
+		return r.status == 200 and #r.response == 50000 and self.progress ~= nil and self.progress.bytes_received == 50000
 	end)
 
 	local path = sys.get_save_file("http2-example", "download.json")

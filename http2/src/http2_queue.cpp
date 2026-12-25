@@ -91,6 +91,7 @@ uint64_t Http2_Queue_AddRequest(Http2Queue* queue, dmScript::LuaCallbackInfo* ca
     request.m_StartTime = dmTime::GetMonotonicTime();
     request.m_Deadline = timeout_us != 0 ? request.m_StartTime + timeout_us : 0;
     request.m_AbortKind = 0;
+    request.m_HasProgress = false;
 
     if (queue->m_Requests.Full())
     {
@@ -99,6 +100,77 @@ uint64_t Http2_Queue_AddRequest(Http2Queue* queue, dmScript::LuaCallbackInfo* ca
     queue->m_Requests.Push(request);
 
     return request.m_Id;
+}
+
+bool Http2_Queue_MarkAborted(Http2Queue* queue, uint64_t id, const char* kind)
+{
+    if (queue->m_Mutex == 0)
+    {
+        return false;
+    }
+
+    DM_MUTEX_SCOPED_LOCK(queue->m_Mutex);
+
+    int32_t index = FindRequest(queue, id);
+
+    if (index < 0 || queue->m_Requests[index].m_AbortKind != 0)
+    {
+        return false;
+    }
+
+    queue->m_Requests[index].m_AbortKind = kind;
+
+    return true;
+}
+
+void Http2_Queue_SetProgress(Http2Queue* queue, uint64_t id, const Http2Progress* progress)
+{
+    if (queue->m_Mutex == 0)
+    {
+        return;
+    }
+
+    DM_MUTEX_SCOPED_LOCK(queue->m_Mutex);
+
+    int32_t index = FindRequest(queue, id);
+
+    if (index >= 0 && queue->m_Requests[index].m_AbortKind == 0)
+    {
+        queue->m_Requests[index].m_HasProgress = true;
+        queue->m_Requests[index].m_Progress = *progress;
+    }
+}
+
+void Http2_Queue_TakeProgress(Http2Queue* queue, dmArray<Http2ProgressDelivery>& out)
+{
+    if (queue->m_Mutex == 0)
+    {
+        return;
+    }
+
+    DM_MUTEX_SCOPED_LOCK(queue->m_Mutex);
+
+    for (uint32_t i = 0; i != queue->m_Requests.Size(); ++i)
+    {
+        Http2Request& request = queue->m_Requests[i];
+
+        if (!request.m_HasProgress || request.m_AbortKind != 0)
+        {
+            continue;
+        }
+
+        request.m_HasProgress = false;
+
+        Http2ProgressDelivery delivery;
+        delivery.m_Callback = request.m_Callback;
+        delivery.m_Progress = request.m_Progress;
+
+        if (out.Full())
+        {
+            out.OffsetCapacity(QUEUE_CAPACITY_STEP);
+        }
+        out.Push(delivery);
+    }
 }
 
 void Http2_Queue_MarkExpired(Http2Queue* queue, uint64_t now, dmArray<uint64_t>& ids)
@@ -129,7 +201,7 @@ void Http2_Queue_MarkExpired(Http2Queue* queue, uint64_t now, dmArray<uint64_t>&
     }
 }
 
-// The game was promised a timeout, so a response that made it in the last
+// The game was promised a timeout or a cancelation, so a response that made it in the last
 // moment is dropped too. What is known about sending is kept
 static void ToAborted(Http2Result* result, const char* kind)
 {
@@ -182,6 +254,8 @@ bool Http2_Queue_PushResult(Http2Queue* queue, uint64_t id, Http2Result* result)
     delivery.m_Label = request.m_Label;
     delivery.m_StartTime = request.m_StartTime;
     delivery.m_Result = *result;
+    delivery.m_HasProgress = request.m_HasProgress && request.m_AbortKind == 0;
+    delivery.m_Progress = request.m_Progress;
 
     if (queue->m_Deliveries.Full())
     {

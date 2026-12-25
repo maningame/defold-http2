@@ -52,7 +52,8 @@ check_jni() {
   fi
 }
 
-check_jni Http2Bridge nativeResult "$(grep -oP 'native_method.signature = \(char\*\)"\K[^"]+' "$CPP")"
+check_jni Http2Bridge nativeResult "$(grep -oP 'native_methods\[0\].signature = \(char\*\)"\K[^"]+' "$CPP")"
+check_jni Http2Bridge nativeProgress "$(grep -oP 'native_methods\[1\].signature = \(char\*\)"\K[^"]+' "$CPP")"
 check_jni Http2Bridge create "$(grep -oP 'GetStaticMethodID\(bridge, "create", "\K[^"]+' "$CPP")"
 
 for method in request cancel cancelAll evictIdle; do
@@ -67,4 +68,20 @@ fi
 
 echo "ok  JNI names and signatures match the classes"
 
-java -cp "$OUT$CP" com.maningame.http2.Http2Test
+# Independent parts at the same time
+PARTS=4
+PIDS=()
+
+for ((i = 0; i < PARTS; i++)); do
+  java -cp "$OUT$CP" com.maningame.http2.Http2Test "$i/$PARTS" > "$CACHE/part$i.log" 2>&1 &
+  PIDS+=($!)
+done
+
+STATUS=0
+
+for ((i = 0; i < PARTS; i++)); do
+  wait "${PIDS[$i]}" || STATUS=1
+  cat "$CACHE/part$i.log"
+done
+
+exit $STATUS

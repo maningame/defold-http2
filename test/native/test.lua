@@ -320,43 +320,218 @@ case("a failure without a text is still a failure", function()
 	eq("memory", response.error, "error")
 end)
 
-case("path: body saved for status 200 only, through a temp file", function()
-	local path = os.tmpname()
-	os.remove(path)
+local function write_file(path, content)
+	local file = assert(io.open(path, "wb"))
+	file:write(content)
+	file:close()
+end
 
-	http2.request("https://example.com/g", "GET", collect("g"), nil, nil, { path = path })
-	test.deliver(test.requests()[1].id, { status = 200, body = "file\0data", sent = true })
+local function read_file(path)
+	local file = io.open(path, "rb")
+	local content = file and file:read("*a")
+
+	if file then
+		file:close()
+	end
+
+	return content
+end
+
+case("path: the temp file replaces the target for status 200 only", function()
+	local path = os.tmpname()
+	write_file(path, "old")
+
+	local function download()
+		http2.request("https://example.com/g", "GET", collect("g"), nil, nil, { path = path })
+		return test.requests()[1]
+	end
+
+	local r = download()
+	eq(path .. "._http2tmp-", r.temp_path:sub(1, #path + 11), "temp file next to the target")
+	write_file(r.temp_path, "file\0data")
+	eq("old", read_file(path), "target untouched before the delivery")
+	test.deliver(r.id, { status = 200, temp_path = r.temp_path, sent = true })
 	test.update()
 
 	local response = take_responses()[1].response
 	eq(path, response.path, "path")
 	eq(nil, response.response, "no response field")
 	eq(nil, response.error, "no error")
-	local file = assert(io.open(path, "rb"))
-	eq("file\0data", file:read("*a"), "file content")
-	file:close()
-	assert(io.open(path .. "._httptmp", "rb") == nil, "temp file removed")
+	eq("file\0data", read_file(path), "file content")
+	eq(nil, read_file(r.temp_path), "temp file renamed")
 
-	http2.request("https://example.com/g", "GET", collect("g"), nil, nil, { path = path })
-	test.deliver(test.requests()[1].id, { status = 404, body = "not found", sent = true })
+	r = download()
+	test.deliver(r.id, { status = 404, sent = true })
+	test.update()
+	response = take_responses()[1].response
+	eq(404, response.status, "status")
+	eq(nil, response.error, "404 is not an error")
+	eq("file\0data", read_file(path), "file untouched on 404")
+
+	-- The platform failed to write
+	r = download()
+	test.deliver(r.id, { status = 200, error = "Failed to write to temp file", error_kind = "file", sent = true })
+	test.update()
+	eq("file", take_responses()[1].response.error_kind, "platform write error")
+	eq("file\0data", read_file(path), "file untouched on a write error")
+
+	-- Two downloads of one path do not share a temp file, the last result wins
+	local r1, r2 = download(), download()
+	assert(r1.temp_path ~= r2.temp_path, "temp files differ")
+	write_file(r1.temp_path, "one")
+	write_file(r2.temp_path, "two")
+	test.deliver(r2.id, { status = 200, temp_path = r2.temp_path, sent = true })
+	test.deliver(r1.id, { status = 200, temp_path = r1.temp_path, sent = true })
 	test.update()
 	take_responses()
-	file = assert(io.open(path, "rb"))
-	eq("file\0data", file:read("*a"), "file untouched on 404")
-	file:close()
+	eq("one", read_file(path), "whole file of the last one")
+
+	-- Dropped results delete their files
+	r = download()
+	write_file(r.temp_path, "canceled")
+	http2.cancel(r.id)
+	test.deliver(r.id, { status = 200, temp_path = r.temp_path, sent = true })
+	test.update()
+	eq("canceled", take_responses()[1].response.error_kind, "canceled")
+	eq(nil, read_file(r.temp_path), "temp file of a canceled download deleted")
+
+	r = download()
+	write_file(r.temp_path, "script is gone")
+	test.invalidate_all()
+	test.deliver(r.id, { status = 200, temp_path = r.temp_path, sent = true })
+	test.update()
+	eq(nil, read_file(r.temp_path), "temp file of a deleted script deleted")
+	eq("one", read_file(path), "target untouched")
 	os.remove(path)
 
 	http2.request("https://example.com/g", "GET", collect("g"), nil, nil, { path = "/nonexistent-dir/x/y" })
-	test.deliver(test.requests()[1].id, { status = 200, body = "z", sent = true })
+	r = test.requests()[1]
+	test.deliver(r.id, { status = 200, temp_path = r.temp_path, sent = true })
 	test.update()
 	response = take_responses()[1].response
-	eq("Failed to write to temp file", response.error, "write error")
-	eq("file", response.error_kind, "write error kind")
+	eq("Failed to write to temp file", response.error, "rename error")
+	eq("file", response.error_kind, "rename error kind")
+	test.canceled()
 end)
 
-case("report_progress and proxy go to http.request untouched", function()
+case("request returns an id, cancel: one canceled callback, later", function()
+	local before = test.live_callbacks()
+	test.on_cancel("not_sent")
+	local id = http2.request("https://example.com/c", "POST", collect("c"), nil, "x")
+	eq("number", type(id), "id type")
+	eq(test.requests()[1].id, id, "id")
+
+	eq(true, http2.cancel(id), "canceled")
+	eq(0, #take_responses(), "the callback is not called from cancel")
+	eq(false, http2.cancel(id), "second cancel")
+	eq(1, #test.canceled(), "platform canceled once")
+	test.deliver(id, { status = 200, body = "late", sent = true })
+	test.update()
+
+	local list = take_responses()
+	eq(1, #list, "one callback")
+	eq(0, list[1].response.status, "status")
+	eq("canceled", list[1].response.error_kind, "kind")
+	eq(false, list[1].response.sent, "sent")
+	eq(before, test.live_callbacks(), "callback released")
+	eq(false, http2.cancel(id), "cancel of a finished request")
+	test.on_cancel("sent")
+
+	-- The response is already here and wins
+	id = http2.request("https://example.com/c", "GET", collect("c"))
+	test.requests()
+	test.deliver(id, { status = 200, body = "in time", sent = true })
+	eq(false, http2.cancel(id), "too late")
+	test.update()
+	eq("in time", take_responses()[1].response.response, "response")
+
+	for _, value in ipairs({ 0, -1, 1.5, id + 1000, 1e300, 0 / 0 }) do
+		eq(false, http2.cancel(value), "unknown id " .. tostring(value))
+	end
+
+	eq(false, http2.cancel(nil), "nil")
+	assert(not pcall(http2.cancel, "1"), "a string is an error")
+	eq(0, #test.canceled(), "platform untouched")
+end)
+
+case("cancel from a callback, also of itself", function()
+	local second
+	local kinds = {}
+	http2.request("https://example.com/1", "GET", function(_, _, response)
+		http2.cancel(second)
+	end)
+	second = http2.request("https://example.com/2", "GET", function(_, _, response)
+		table.insert(kinds, response.error_kind)
+	end)
+	local requests = test.requests()
+	test.deliver(requests[1].id, { status = 200, body = "x", sent = true })
+	test.update()
+	test.update()
+	eq(1, #kinds, "second callback once")
+	eq("canceled", kinds[1], "kind")
+
+	local id, calls = nil, {}
+	id = http2.request("https://example.com/3", "GET", function(_, _, response)
+		table.insert(calls, response.error_kind or "progress")
+		http2.cancel(id)
+	end, nil, nil, { report_progress = true })
+	test.requests()
+	test.progress(id, 0, 1, 10)
+	test.update()
+	test.update()
+	eq("progress,canceled", table.concat(calls, ","), "calls")
+	test.canceled()
+end)
+
+case("progress: format of the engine, one call per update, the last before the result", function()
+	local before = test.live_callbacks()
+	http2.request("https://example.com/p", "GET", collect("p"), nil, nil, { report_progress = true, max_response_size = 1000 })
+	local r = test.requests()[1]
+	eq(true, r.is_progress, "progress requested")
+	eq(1000, r.max_response_size, "max_response_size")
+	eq(0, #forwarded, "not forwarded")
+
+	test.progress(r.id, 0, 10, 100)
+	test.progress(r.id, 0, 20, 100)
+	test.update()
+	local list = take_responses()
+	eq(1, #list, "one call for two reports")
+	eq(20, list[1].response.bytes_received, "bytes_received")
+	eq(0, list[1].response.bytes_sent, "bytes_sent")
+	eq(100, list[1].response.bytes_total, "bytes_total")
+	eq(nil, list[1].response.status, "no status")
+	test.update()
+	eq(0, #take_responses(), "nothing new")
+
+	test.progress(r.id, 0, 5e9, -1)
+	test.deliver(r.id, { status = 200, body = "done", sent = true })
+	test.progress(r.id, 0, 6e9, -1)
+	test.update()
+	list = take_responses()
+	eq(2, #list, "progress and result")
+	eq(5e9, list[1].response.bytes_received, "over 4 GiB")
+	eq(-1, list[1].response.bytes_total, "unknown total")
+	eq("done", list[2].response.response, "result last")
+	assert(list[1].id ~= list[2].id, "message ids differ")
+
+	http2.request("https://example.com/p", "GET", collect("p"), nil, nil, { report_progress = true })
+	r = test.requests()[1]
+	test.progress(r.id, 0, 1, 2)
+	test.update_limited(1)
+	eq(0, #take_responses(), "no memory: skipped")
+	eq(false, test.instance(), "instance restored")
+	test.progress(r.id, 0, 1, 2)
+	test.invalidate_all()
+	test.update()
+	test.deliver(r.id, { status = 200, body = "x", sent = true })
+	test.update()
+	eq(0, #take_responses(), "deleted script: not called")
+	eq(before, test.live_callbacks(), "callbacks released")
+end)
+
+case("proxy goes to http.request untouched", function()
 	local cb = collect("p")
-	local options = { report_progress = true }
+	local options = { proxy = "http://proxy:8080", report_progress = true }
 	local a, b = http2.request("https://example.com/p", "GET", cb, nil, nil, options)
 	eq("fwd1", a, "return value 1")
 	eq("fwd2", b, "return value 2")
@@ -365,9 +540,6 @@ case("report_progress and proxy go to http.request untouched", function()
 	eq("https://example.com/p", forwarded[1][1], "url")
 	eq(cb, forwarded[1][3], "callback")
 	eq(options, forwarded[1][6], "options")
-
-	http2.request("https://example.com/p", "GET", cb, nil, nil, { proxy = "http://proxy:8080" })
-	eq(2, #forwarded, "proxy forwarded")
 	eq(0, #test.requests(), "platform untouched")
 	forwarded = {}
 end)
@@ -386,6 +558,8 @@ case("argument errors are lua errors, nothing leaks", function()
 	assert(not ok and err:find("timeout must be a number"), err)
 	ok, err = pcall(http2.request, "https://example.com/", "GET", collect("x"), nil, nil, { path = 1 })
 	assert(not ok and err:find("path must be a string"), err)
+	ok, err = pcall(http2.request, "https://example.com/", "GET", collect("x"), nil, nil, { max_response_size = "1" })
+	assert(not ok and err:find("max_response_size must be a number"), err)
 	eq(before, test.live_callbacks(), "no callbacks leaked")
 	eq(0, #test.requests(), "nothing sent")
 end)
@@ -426,9 +600,12 @@ case("stress: 2000 results from 4 threads, each callback once", function()
 
 	for i = 1, 2000 do
 		http2.request("https://example.com/s" .. i, "GET", function(self, id, response)
+			if response.bytes_total then
+				return
+			end
 			assert(response.status == 200)
 			count = count + 1
-		end)
+		end, nil, nil, { report_progress = true })
 	end
 
 	for _, r in ipairs(test.requests()) do
@@ -479,6 +656,8 @@ case("without a native transport every call goes to http.request", function()
 	eq(5, forwarded[1].n, "argument count")
 	eq("body", forwarded[1][5], "body")
 	eq(0, #test.requests(), "platform untouched")
+	eq(false, http2.cancel(nil), "cancel does nothing")
+	eq(false, http2.cancel(1), "cancel does nothing with a number")
 
 	local events = #test.counters().activate
 	test.event("deactivate")

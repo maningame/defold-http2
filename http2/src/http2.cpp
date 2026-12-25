@@ -28,13 +28,15 @@
 struct Http2Context
 {
     Http2Context()
-    : m_DefaultTimeout(0.0f)
+    : m_TempToken(0)
+    , m_DefaultTimeout(0.0f)
     , m_IsNative(false)
     , m_IsLog(false)
     {
     }
 
     Http2Queue m_Queue;
+    uint64_t   m_TempToken;         // tells the temporary files of this run from those a killed app left
     float      m_DefaultTimeout;    // network.http_timeout, seconds, like http.request
     bool       m_IsNative;
     bool       m_IsLog;
@@ -55,6 +57,13 @@ void Http2_FreeResult(Http2Result* result)
     free(result->m_Error);
     free(result->m_ErrorKind);
     free(result->m_Protocol);
+
+    if (result->m_TempPath != 0)
+    {
+        remove(result->m_TempPath);
+        free(result->m_TempPath);
+    }
+
     *result = Http2Result();
 }
 
@@ -68,8 +77,13 @@ void Http2_DeliverResult(uint64_t id, Http2Result* result)
     }
 }
 
+void Http2_ReportProgress(uint64_t id, const Http2Progress* progress)
+{
+    Http2_Queue_SetProgress(&g_Http2.m_Queue, id, progress);
+}
+
 // ---------------------------------------------------------------------------
-// http2.request
+// http2.request, http2.cancel
 
 // The call is passed to http.request with the arguments untouched. http is
 // registered by another engine extension, so it is looked up on every call
@@ -101,15 +115,26 @@ static bool NeedsForward(lua_State* L, int top)
         return false;
     }
 
-    lua_getfield(L, 6, "report_progress");
-    bool is_progress = lua_toboolean(L, -1);
-    lua_pop(L, 1);
-
     lua_getfield(L, 6, "proxy");
     bool is_proxy = !lua_isnil(L, -1);
     lua_pop(L, 1);
 
-    return is_progress || is_proxy;
+    return is_proxy;
+}
+
+// The body is written next to the target, so that renaming it is atomic. Each
+// request has a file of its own: downloads to one path do not mix
+static char* MakeTempPath(const char* path, uint64_t id)
+{
+    size_t size = strlen(path) + 64;
+    char* temp = (char*)malloc(size);
+
+    if (temp != 0)
+    {
+        snprintf(temp, size, "%s._http2tmp-%llx-%llu", path, (unsigned long long)g_Http2.m_TempToken, (unsigned long long)id);
+    }
+
+    return temp;
 }
 
 // "METHOD scheme://host/path" without the query: queries carry keys and ids
@@ -183,6 +208,8 @@ static int Http2_Request(lua_State* L)
     }
 
     double timeout = g_Http2.m_DefaultTimeout;
+    double max_response_size = 0.0;
+    bool is_progress = false;
     const char* path = 0;
 
     if (top >= 6 && !lua_isnil(L, 6))
@@ -198,6 +225,21 @@ static int Http2_Request(lua_State* L)
             }
             timeout = lua_tonumber(L, -1);
         }
+        lua_pop(L, 1);
+
+        lua_getfield(L, 6, "max_response_size");
+        if (!lua_isnil(L, -1))
+        {
+            if (lua_type(L, -1) != LUA_TNUMBER)
+            {
+                return luaL_error(L, "http2.request: options.max_response_size must be a number");
+            }
+            max_response_size = lua_tonumber(L, -1);
+        }
+        lua_pop(L, 1);
+
+        lua_getfield(L, 6, "report_progress");
+        is_progress = lua_toboolean(L, -1);
         lua_pop(L, 1);
 
         // The value stays on the stack until the call returns, so the string
@@ -281,52 +323,104 @@ static int Http2_Request(lua_State* L)
     request.m_Body = body;
     request.m_BodyLength = (uint32_t)body_length;
     request.m_TimeoutMs = request_timeout_ms;
+    request.m_IsProgress = is_progress;
 
-    Http2Platform_Request(&request);
+    if (max_response_size > 0.0)
+    {
+        request.m_MaxResponseSize = max_response_size < 1.0 ? 1 : max_response_size > 9e15 ? 9000000000000000ull : (uint64_t)max_response_size;
+    }
 
-    return 0;
+    char* temp_path = path != 0 ? MakeTempPath(path, id) : 0;
+    request.m_TempPath = temp_path;
+
+    if (path != 0 && temp_path == 0)
+    {
+        Http2Result result;
+        result.m_ErrorKind = Http2_StrDup("memory");
+        Http2_DeliverResult(id, &result);
+    }
+    else
+    {
+        Http2Platform_Request(&request);
+    }
+
+    free(temp_path);
+
+    // A counter from 1: exact in a lua number up to 2^53
+    lua_pushnumber(L, (lua_Number)id);
+
+    return 1;
+}
+
+// Stops a request that MarkAborted or MarkExpired has marked. Its failure is
+// delivered with the next flush
+static void StopRequest(uint64_t id)
+{
+    Http2CancelResult canceled = Http2Platform_Cancel(id);
+
+    if (canceled == HTTP2_CANCEL_PENDING)
+    {
+        return;
+    }
+
+    // Becomes the failure the request was marked with
+    Http2Result result;
+    result.m_Sent = canceled == HTTP2_CANCEL_SENT;
+    Http2_DeliverResult(id, &result);
+}
+
+// http2.cancel(id): true if the request was running. The callback is not called
+// from here, it gets error_kind "canceled" from a later update
+static int Http2_Cancel(lua_State* L)
+{
+    double number = 0.0;
+
+    // nil is what a forwarded http2.request returns
+    if (!lua_isnoneornil(L, 1))
+    {
+        luaL_checktype(L, 1, LUA_TNUMBER);
+        number = lua_tonumber(L, 1);
+    }
+
+    bool is_id = g_Http2.m_IsNative && number >= 1.0 && number <= 9007199254740992.0;
+    uint64_t id = is_id ? (uint64_t)number : 0;
+    bool is_running = is_id && (double)id == number && Http2_Queue_MarkAborted(&g_Http2.m_Queue, id, "canceled");
+
+    if (is_running)
+    {
+        StopRequest(id);
+    }
+
+    lua_pushboolean(L, is_running);
+
+    return 1;
 }
 
 // ---------------------------------------------------------------------------
 // Delivery on the main thread
 
-// Same as the engine: the file is written only for status 200, through a
-// temporary file, so a failed download never leaves half a file behind
-static bool WriteResponseFile(const char* path, const char* data, uint32_t length)
+// The platform has streamed the body into a temporary file. The target is
+// replaced here, on the main thread, once it is certain that the game gets this
+// result: a canceled or failed download leaves the old file alone
+static void FinishFile(Http2Delivery* delivery)
 {
-    size_t tmp_size = strlen(path) + sizeof("._httptmp");
-    char* tmp = (char*)malloc(tmp_size);
+    Http2Result* result = &delivery->m_Result;
 
-    if (tmp == 0)
+    if (delivery->m_Path == 0 || result->m_Status != 200 || result->m_ErrorKind != 0)
     {
-        return false;
+        return;
     }
 
-    snprintf(tmp, tmp_size, "%s._httptmp", path);
-
-    FILE* file = fopen(tmp, "wb");
-    bool is_ok = file != 0;
-
-    if (is_ok)
+    if (result->m_TempPath != 0 && rename(result->m_TempPath, delivery->m_Path) == 0)
     {
-        is_ok = length == 0 || fwrite(data, 1, length, file) == length;
-        is_ok = (fclose(file) == 0) && is_ok;
+        free(result->m_TempPath);
+        result->m_TempPath = 0;
+        return;
     }
 
-    if (is_ok)
-    {
-        is_ok = rename(tmp, path) == 0;
-    }
-
-    if (!is_ok)
-    {
-        dmLogError("Failed to write the http2 response to '%s'", path);
-        remove(tmp);
-    }
-
-    free(tmp);
-
-    return is_ok;
+    dmLogError("Failed to write the http2 response to '%s'", delivery->m_Path);
+    result->m_Error = Http2_StrDup("Failed to write to temp file");
+    result->m_ErrorKind = Http2_StrDup("file");
 }
 
 // Walks the "name\0value\0" pairs. Returns false at the end
@@ -381,20 +475,12 @@ static void PushResponse(lua_State* L, const Http2Delivery* delivery)
 
     if (delivery->m_Path != 0)
     {
-        if (result->m_Status == 200 && !WriteResponseFile(delivery->m_Path, result->m_Body, result->m_BodyLength))
-        {
-            lua_pushliteral(L, "Failed to write to temp file");
-            lua_setfield(L, -2, "error");
-            lua_pushliteral(L, "file");
-            lua_setfield(L, -2, "error_kind");
-        }
-
         lua_pushstring(L, delivery->m_Path);
         lua_setfield(L, -2, "path");
     }
     else
     {
-        lua_pushlstring(L, result->m_Body != 0 ? result->m_Body : "", result->m_BodyLength);
+        lua_pushlstring(L, result->m_Body != 0 ? result->m_Body : "", result->m_Body != 0 ? (size_t)result->m_BodyLength : 0);
         lua_setfield(L, -2, "response");
     }
 
@@ -406,9 +492,9 @@ static void PushResponse(lua_State* L, const Http2Delivery* delivery)
 
     // Like the engine: the range comes from Content-Range, otherwise the
     // document is the whole body
-    int range_start = 0;
-    int range_end = 0;
-    int document_size = 0;
+    long long range_start = 0;
+    long long range_end = 0;
+    long long document_size = 0;
     bool has_range = false;
 
     lua_newtable(L);
@@ -424,7 +510,7 @@ static void PushResponse(lua_State* L, const Http2Delivery* delivery)
 
         if (!has_range && strcmp(name, "content-range") == 0)
         {
-            has_range = sscanf(value, "bytes %d-%d/%d", &range_start, &range_end, &document_size) == 3;
+            has_range = sscanf(value, "bytes %lld-%lld/%lld", &range_start, &range_end, &document_size) == 3;
         }
     }
 
@@ -432,16 +518,17 @@ static void PushResponse(lua_State* L, const Http2Delivery* delivery)
 
     if (!has_range && result->m_Status != 0)
     {
-        document_size = (int)result->m_BodyLength;
+        document_size = (long long)result->m_BodyLength;
         range_start = 0;
         range_end = document_size > 0 ? document_size - 1 : 0;
     }
 
-    lua_pushinteger(L, range_start);
+    // Numbers, not integers: lua_Integer has 32 bits on armv7
+    lua_pushnumber(L, (lua_Number)range_start);
     lua_setfield(L, -2, "range_start");
-    lua_pushinteger(L, range_end);
+    lua_pushnumber(L, (lua_Number)range_end);
     lua_setfield(L, -2, "range_end");
-    lua_pushinteger(L, document_size);
+    lua_pushnumber(L, (lua_Number)document_size);
     lua_setfield(L, -2, "document_size");
 
     // A failure whose text did not get memory is still a failure
@@ -474,8 +561,8 @@ static void LogDelivery(const Http2Delivery* delivery)
         detail = result->m_ErrorKind;
     }
 
-    dmLogInfo("%s -> %d %s %.0f ms, %u bytes", delivery->m_Label, result->m_Status,
-              detail != 0 ? detail : "", ms, result->m_BodyLength);
+    dmLogInfo("%s -> %d %s %.0f ms, %llu bytes", delivery->m_Label, result->m_Status,
+              detail != 0 ? detail : "", ms, (unsigned long long)result->m_BodyLength);
 }
 
 static void FreeDelivery(Http2Delivery* delivery)
@@ -492,16 +579,30 @@ struct Http2Call
     Http2Call()
     : m_Callback(0)
     , m_Delivery(0)
+    , m_Progress(0)
     , m_IsCollect(false)
     , m_IsSetupFailed(false)
     {
     }
 
     dmScript::LuaCallbackInfo* m_Callback;
-    const Http2Delivery*       m_Delivery;
+    const Http2Delivery*       m_Delivery;      // the final result, or
+    const Http2Progress*       m_Progress;      // the progress so far
     bool                       m_IsCollect;     // the previous try ran out of memory: collect garbage first
     bool                       m_IsSetupFailed;
 };
+
+// The table of the engine's http.request for report_progress
+static void PushProgress(lua_State* L, const Http2Progress* progress)
+{
+    lua_newtable(L);
+    lua_pushnumber(L, (lua_Number)progress->m_Sent);
+    lua_setfield(L, -2, "bytes_sent");
+    lua_pushnumber(L, (lua_Number)progress->m_Received);
+    lua_setfield(L, -2, "bytes_received");
+    lua_pushnumber(L, (lua_Number)progress->m_Total);
+    lua_setfield(L, -2, "bytes_total");
+}
 
 // Runs under lua_cpcall. The extension update has no protected call above it:
 // a Lua error here, "not enough memory" for a large body above all, would
@@ -523,9 +624,19 @@ static int Http2_CallProtected(lua_State* L)
     }
 
     static const dmhash_t HTTP_RESPONSE = dmHashString64("http_response");
+    static const dmhash_t HTTP_REQUEST_PROGRESS = dmHashString64("http_request_progress");
 
-    dmScript::PushHash(L, HTTP_RESPONSE);
-    PushResponse(L, call->m_Delivery);
+    if (call->m_Progress != 0)
+    {
+        dmScript::PushHash(L, HTTP_REQUEST_PROGRESS);
+        PushProgress(L, call->m_Progress);
+    }
+    else
+    {
+        dmScript::PushHash(L, HTTP_RESPONSE);
+        PushResponse(L, call->m_Delivery);
+    }
+
     dmScript::PCall(L, 3, 0);
     dmScript::TeardownCallback(call->m_Callback);
 
@@ -544,7 +655,7 @@ static void RestoreInstance(lua_State* L, int index)
 static void ToMemoryFailure(Http2Result* result)
 {
     char error[80];
-    snprintf(error, sizeof(error), "Not enough memory for the response, %u bytes", result->m_BodyLength);
+    snprintf(error, sizeof(error), "Not enough memory for the response, %llu bytes", (unsigned long long)result->m_BodyLength);
 
     char* url = result->m_Url;
     bool is_sent = result->m_Sent;
@@ -556,6 +667,32 @@ static void ToMemoryFailure(Http2Result* result)
     result->m_Error = Http2_StrDup(error);
     result->m_ErrorKind = Http2_StrDup("memory");
     result->m_Sent = is_sent;
+}
+
+// Shows the progress to the game. Out of memory here only skips it
+static void CallProgress(dmScript::LuaCallbackInfo* callback, const Http2Progress* progress)
+{
+    if (!dmScript::IsCallbackValid(callback))
+    {
+        return;
+    }
+
+    lua_State* L = dmScript::GetCallbackLuaContext(callback);
+    int top = lua_gettop(L);
+
+    dmScript::GetInstance(L);
+
+    Http2Call call;
+    call.m_Callback = callback;
+    call.m_Progress = progress;
+
+    if (lua_cpcall(L, Http2_CallProtected, &call) != 0)
+    {
+        lua_pop(L, 1);
+        RestoreInstance(L, top + 1);
+    }
+
+    lua_settop(L, top);
 }
 
 static void Http2_OnDelivery(Http2Delivery* delivery, void*)
@@ -582,6 +719,14 @@ static void Http2_OnDelivery(Http2Delivery* delivery, void*)
         return;
     }
 
+    // The last report, 100% as a rule, comes before the result
+    if (delivery->m_HasProgress)
+    {
+        CallProgress(callback, &delivery->m_Progress);
+    }
+
+    FinishFile(delivery);
+
     lua_State* L = dmScript::GetCallbackLuaContext(callback);
     int top = lua_gettop(L);
 
@@ -599,8 +744,8 @@ static void Http2_OnDelivery(Http2Delivery* delivery, void*)
     {
         lua_pop(L, 1);
         RestoreInstance(L, top + 1);
-        dmLogError("http2: not enough memory for the response of %s, %u bytes",
-                   delivery->m_Label != 0 ? delivery->m_Label : "a request", delivery->m_Result.m_BodyLength);
+        dmLogError("http2: not enough memory for the response of %s, %llu bytes",
+                   delivery->m_Label != 0 ? delivery->m_Label : "a request", (unsigned long long)delivery->m_Result.m_BodyLength);
 
         ToMemoryFailure(&delivery->m_Result);
         call.m_IsCollect = true;
@@ -648,6 +793,7 @@ static void Http2_OnDiscardStale(Http2Delivery* delivery, void*)
 static const luaL_reg Module_methods[] =
 {
     {"request", Http2_Request},
+    {"cancel", Http2_Cancel},
     {0, 0}
 };
 
@@ -680,6 +826,11 @@ static ExtensionResult InitializeHttp2Ext(ExtensionParams* params)
     // previous lua state is dropped before it can be flushed into the new one
     Http2_Queue_Destroy(&g_Http2.m_Queue, Http2_OnDiscardStale, 0);
     Http2_Queue_Create(&g_Http2.m_Queue);
+
+    if (g_Http2.m_TempToken == 0)
+    {
+        g_Http2.m_TempToken = dmTime::GetTime();
+    }
 
     HConfigFile config = params->m_ConfigFile;
 
@@ -732,17 +883,20 @@ static void ExpireRequests()
 
     for (uint32_t i = 0; i != ids.Size(); ++i)
     {
-        Http2CancelResult canceled = Http2Platform_Cancel(ids[i]);
+        StopRequest(ids[i]);
+    }
+}
 
-        if (canceled == HTTP2_CANCEL_PENDING)
-        {
-            continue;
-        }
+static void FlushProgress()
+{
+    dmArray<Http2ProgressDelivery> progress;
+    Http2_Queue_TakeProgress(&g_Http2.m_Queue, progress);
 
-        // Becomes the failure the request was marked with
-        Http2Result result;
-        result.m_Sent = canceled == HTTP2_CANCEL_SENT;
-        Http2_DeliverResult(ids[i], &result);
+    // Callbacks are destroyed by the flush of results only, so a callback that
+    // cancels requests does not invalidate the rest of the list
+    for (uint32_t i = 0; i != progress.Size(); ++i)
+    {
+        CallProgress(progress[i].m_Callback, &progress[i].m_Progress);
     }
 }
 
@@ -751,6 +905,7 @@ static ExtensionResult OnUpdateHttp2Ext(ExtensionParams* params)
     if (g_Http2.m_IsNative)
     {
         ExpireRequests();
+        FlushProgress();
     }
 
     Http2_Queue_Flush(&g_Http2.m_Queue, Http2_OnDelivery, 0);

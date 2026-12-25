@@ -7,7 +7,8 @@
   - name: request
     type: function
     desc: Perform an HTTP/HTTPS request. Same arguments and callback as http.request. The callback
-          is called once. Options report_progress and proxy send the request through http.request.
+          is called once with the response, and before that with the progress if report_progress is set.
+          Option proxy sends the request through http.request.
 
     parameters:
     - name: url
@@ -23,8 +24,10 @@
       desc: Response callback function(self, id, response). The response has the http.request
             fields status, response (or path), headers (lower case names), url, range_start,
             range_end, document_size, plus error and error_kind on failure, sent and protocol.
-            error_kind is one of dns, connect, timeout, ssl, io, canceled, invalid_request, file, memory.
+            error_kind is one of dns, connect, timeout, ssl, io, canceled, invalid_request, file, memory,
+            too_large.
             sent is false only when no attempt of the request was sent, so repeating it is safe.
+            Progress has the fields bytes_sent, bytes_received and bytes_total (-1 if unknown) and no status.
 
     - name: headers
       type: table
@@ -40,8 +43,30 @@
       type: table
       optional: true
       desc: timeout (seconds from the call, limit of the whole request, default network.http_timeout),
-            path (save the body to this file for status 200), report_progress and proxy
-            (handled by http.request), ignore_cache and chunked_transfer (ignored)
+            path (stream the body to this file for status 200), max_response_size (bytes, larger
+            responses fail with error_kind too_large), report_progress (call the callback with the
+            progress), proxy (handled by http.request), ignore_cache and chunked_transfer (ignored)
+
+    returns:
+    - name: id
+      type: number
+      desc: Request id for http2.cancel. nil if the request went to http.request
+
+  - name: cancel
+    type: function
+    desc: Cancel a request. Its callback is called once from a later update with status 0 and
+          error_kind canceled; a file of options.path stays as it was. Whether the server got the
+          request is in the field sent.
+
+    parameters:
+    - name: id
+      type: number
+      desc: Id returned by http2.request; nil is allowed and does nothing
+
+    returns:
+    - name: canceled
+      type: boolean
+      desc: false if the request is unknown, finished or already canceled
 
   - name: backend
     type: string

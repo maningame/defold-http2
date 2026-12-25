@@ -1,5 +1,7 @@
 package com.maningame.http2;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.net.ConnectException;
@@ -29,6 +31,9 @@ import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
+import okio.Buffer;
+import okio.BufferedSink;
+import okio.BufferedSource;
 
 /**
  * HTTP client of the extension. Plain Java on top of OkHttp, with no Android
@@ -41,7 +46,8 @@ public final class Http2 {
     public interface Sink {
         /**
          * @param status    HTTP status, 0 if there is no response
-         * @param body      response body, null if there is no response
+         * @param body      response body, null if there is no response or it went to a file
+         * @param bodyLength length of the body, in the file too
          * @param headers   "name\0value\0" pairs in UTF-8, names in lower case,
          *                  repeated headers joined with ", "
          * @param url       final url after redirects (UTF-8)
@@ -49,9 +55,14 @@ public final class Http2 {
          * @param errorKind one of the ERROR_* constants, null on success
          * @param sent      the request started going out to the server
          * @param protocol  "h2", "http/1.1" etc., null if there is no response
+         * @param tempPath  file with the complete body (UTF-8), the receiver owns
+         *                  it from now on; null if there is none
          */
-        void onResult(long id, int status, byte[] body, byte[] headers, byte[] url,
-                      byte[] error, String errorKind, boolean sent, String protocol);
+        void onResult(long id, int status, byte[] body, long bodyLength, byte[] headers, byte[] url,
+                      byte[] error, String errorKind, boolean sent, String protocol, byte[] tempPath);
+
+        /** @param total bytes to send or to receive, -1 if unknown */
+        void onProgress(long id, long sent, long received, long total);
     }
 
     public static final String ERROR_DNS = "dns";
@@ -62,6 +73,238 @@ public final class Http2 {
     public static final String ERROR_CANCELED = "canceled";
     public static final String ERROR_INVALID_REQUEST = "invalid_request";
     public static final String ERROR_MEMORY = "memory";
+    public static final String ERROR_FILE = "file";
+    public static final String ERROR_TOO_LARGE = "too_large";
+
+    private static final int CHUNK = 64 * 1024;
+    // HTTP2_PROGRESS_INTERVAL_MS of http2_platform.h
+    private static final long PROGRESS_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(30);
+    // Http2 names the files <path>._http2tmp-<token of the run>-<request id>
+    private static final String TEMP_MARK = "._http2tmp-";
+
+    private static final class TooLargeException extends IOException {
+        TooLargeException(long limit) {
+            super("The response is larger than " + limit + " bytes");
+        }
+    }
+
+    private static final class FileException extends IOException {
+        FileException(IOException cause) {
+            super("Failed to write to temp file", cause);
+        }
+    }
+
+    // Sends at most one report in PROGRESS_INTERVAL_NANOS, and always the last
+    private final class Progress {
+        private final long id;
+        private final long total;
+        private final boolean isUpload;
+        private long reportedNanos = System.nanoTime() - PROGRESS_INTERVAL_NANOS;
+
+        Progress(long id, long total, boolean isUpload) {
+            this.id = id;
+            this.total = total;
+            this.isUpload = isUpload;
+        }
+
+        void report(long bytes, boolean isLast) {
+            long now = System.nanoTime();
+
+            if (isLast || now - reportedNanos >= PROGRESS_INTERVAL_NANOS) {
+                reportedNanos = now;
+                sink.onProgress(id, isUpload ? bytes : 0, isUpload ? 0 : bytes, total);
+            }
+        }
+    }
+
+    private RequestBody withProgress(final long id, final byte[] body, final MediaType contentType) {
+        return new RequestBody() {
+            @Override
+            public MediaType contentType() {
+                return contentType;
+            }
+
+            @Override
+            public long contentLength() {
+                return body.length;
+            }
+
+            @Override
+            public void writeTo(BufferedSink out) throws IOException {
+                Progress progress = new Progress(id, body.length, true);
+
+                for (int offset = 0; offset < body.length; ) {
+                    int count = Math.min(16 * 1024, body.length - offset);
+
+                    out.write(body, offset, count);
+                    offset += count;
+                    progress.report(offset, offset == body.length);
+                }
+            }
+        };
+    }
+
+    // The body of one response: in memory, in a file, or only counted (a status
+    // other than 200 with options.path: the game gets neither body nor file)
+    private static final class Body {
+        byte[] bytes;
+        File file;
+        long length;
+    }
+
+    private Body readBody(Response response, long id, String tempPath, long limit, boolean isProgress)
+        throws IOException {
+        ResponseBody responseBody = response.body();
+        BufferedSource source = responseBody.source();
+        long expected = responseBody.contentLength();
+        Progress progress = isProgress ? new Progress(id, expected, false) : null;
+        Body body = new Body();
+
+        if (limit > 0 && expected > limit) {
+            throw new TooLargeException(limit);
+        }
+
+        if (tempPath != null) {
+            if (response.code() == 200) {
+                body.file = new File(tempPath);
+                deleteStale(body.file);
+            }
+
+            readToFile(source, body, limit, progress);
+        } else if (expected >= 0) {
+            readExact(source, body, expected, progress);
+        } else {
+            Buffer buffer = new Buffer();
+
+            for (long count; (count = source.read(buffer, CHUNK)) != -1; ) {
+                advance(body, count, limit, progress);
+            }
+
+            body.bytes = buffer.readByteArray();
+        }
+
+        if (expected >= 0 && body.length != expected) {
+            if (body.file != null) {
+                body.file.delete();
+            }
+
+            throw new IOException("Content-Length (" + expected + ") and stream length (" + body.length + ") disagree");
+        }
+
+        // Nothing to report for an empty body, like in the engine: 0 of 0 bytes
+        if (progress != null && body.length > 0) {
+            progress.report(body.length, true);
+        }
+
+        return body;
+    }
+
+    private static void advance(Body body, long count, long limit, Progress progress) throws IOException {
+        body.length += count;
+
+        if (limit > 0 && body.length > limit) {
+            throw new TooLargeException(limit);
+        }
+
+        if (progress != null) {
+            progress.report(body.length, false);
+        }
+    }
+
+    // The length is known: one array of that size instead of a buffer and its copy
+    private static void readExact(BufferedSource source, Body body, long expected, Progress progress)
+        throws IOException {
+        if (expected > Integer.MAX_VALUE - 8) {
+            throw new IOException("The response does not fit into memory, " + expected + " bytes", new OutOfMemoryError());
+        }
+
+        body.bytes = new byte[(int) expected];
+
+        while (body.length < expected) {
+            int count = source.read(body.bytes, (int) body.length, (int) Math.min(CHUNK, expected - body.length));
+
+            if (count == -1) {
+                return;
+            }
+
+            advance(body, count, 0, progress);
+        }
+
+        if (!source.exhausted()) {
+            body.length++;
+        }
+    }
+
+    // Writing errors are told apart from network ones; nothing is left on the
+    // disk after either
+    private static void readToFile(BufferedSource source, Body body, long limit, Progress progress)
+        throws IOException {
+        FileOutputStream out = null;
+        boolean isDone = false;
+
+        try {
+            if (body.file != null) {
+                try {
+                    out = new FileOutputStream(body.file);
+                } catch (IOException e) {
+                    throw new FileException(e);
+                }
+            }
+
+            byte[] chunk = new byte[CHUNK];
+
+            for (int count; (count = source.read(chunk, 0, chunk.length)) != -1; ) {
+                advance(body, count, limit, progress);
+
+                if (out != null) {
+                    try {
+                        out.write(chunk, 0, count);
+                    } catch (IOException e) {
+                        throw new FileException(e);
+                    }
+                }
+            }
+
+            isDone = true;
+        } finally {
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (IOException e) {
+                    if (isDone) {
+                        isDone = false;
+                        throw new FileException(e);
+                    }
+                } finally {
+                    if (!isDone) {
+                        body.file.delete();
+                    }
+                }
+            }
+        }
+    }
+
+    // An app killed during a download leaves its temporary file. Files of this
+    // target that carry the token of another run are deleted
+    private static void deleteStale(File temp) {
+        String name = temp.getName();
+        int mark = name.lastIndexOf(TEMP_MARK);
+        File directory = temp.getParentFile();
+
+        if (mark < 0 || directory == null) {
+            return;
+        }
+
+        String ofTarget = name.substring(0, mark + TEMP_MARK.length());
+        String ofRun = name.substring(0, name.lastIndexOf('-') + 1);
+        String[] names = directory.list();
+
+        for (int i = 0; names != null && i < names.length; i++) {
+            if (names[i].startsWith(ofTarget) && !names[i].startsWith(ofRun)) {
+                new File(directory, names[i]).delete();
+            }
+        }
+    }
 
     public static final class Config {
         public long connectTimeoutMs = 10_000;
@@ -246,6 +489,10 @@ public final class Http2 {
             return ERROR_MEMORY;
         }
 
+        if (e instanceof TooLargeException) {
+            return ERROR_TOO_LARGE;
+        }
+
         if (e instanceof UnknownHostException) {
             return ERROR_DNS;
         }
@@ -329,7 +576,7 @@ public final class Http2 {
             kind = ERROR_MEMORY;
         }
 
-        sink.onResult(id, 0, null, null, urlBytes, error, kind, isSent, null);
+        sink.onResult(id, 0, null, 0, null, urlBytes, error, kind, isSent, null, null);
     }
 
     /**
@@ -338,8 +585,13 @@ public final class Http2 {
      * @param headers   "name\0value\0" pairs in UTF-8, may be null
      * @param body      request body, null or empty for none
      * @param timeoutMs time limit of the whole call, 0 for none
+     * @param tempPath  file for the body of a 200, null to return it in memory
+     * @param maxResponseSize limit of the decoded body in bytes, 0 for none
+     * @param isProgress call Sink.onProgress
      */
-    public void request(final long id, byte[] url, byte[] method, byte[] headers, byte[] body, long timeoutMs) {
+    public void request(final long id, byte[] url, byte[] method, byte[] headers, byte[] body, long timeoutMs,
+                        byte[] tempPath, final long maxResponseSize, final boolean isProgress) {
+        final String tempPathText = (tempPath != null) ? utf8(tempPath) : null;
         final String urlText = utf8(url);
         final String methodText = utf8(method);
         final CallState state = new CallState(timeoutMs);
@@ -378,7 +630,7 @@ public final class Http2 {
                     throw new IllegalArgumentException("method " + methodText + " must not have a request body");
                 }
 
-                requestBody = RequestBody.create(body, contentType);
+                requestBody = isProgress ? withProgress(id, body, contentType) : RequestBody.create(body, contentType);
             } else if (requiresBody(methodText)) {
                 requestBody = RequestBody.create(new byte[0], contentType);
             }
@@ -417,9 +669,12 @@ public final class Http2 {
 
             @Override
             public void onResponse(Call call, Response response) {
-                byte[] bytes;
+                Body body = null;
+                byte[] error = null;
+                String errorKind = null;
                 byte[] headers;
                 byte[] url;
+                byte[] path;
                 String protocol;
 
                 // A body that breaks off halfway is a failed request, not a
@@ -427,18 +682,32 @@ public final class Http2 {
                 // Throwable, not only IOException: an OutOfMemoryError anywhere
                 // here would otherwise skip the result and kill the OkHttp thread
                 try (ResponseBody responseBody = response.body()) {
-                    bytes = responseBody.bytes();
+                    try {
+                        body = readBody(response, id, tempPathText, maxResponseSize, isProgress);
+                    } catch (FileException e) {
+                        // The server did answer: the status stays
+                        call.cancel();
+                        error = utf8(e.getMessage());
+                        errorKind = ERROR_FILE;
+                    }
+
+                    path = (body != null && body.file != null) ? utf8(tempPathText) : null;
                     headers = encodeHeaders(response.headers());
                     url = utf8(response.request().url().toString());
                     protocol = response.protocol().toString();
                 } catch (Throwable e) {
+                    if (body != null && body.file != null) {
+                        body.file.delete();
+                    }
+
                     calls.remove(id);
                     fail(id, urlText, e, errorKind(e, call.isCanceled()), true);
                     return;
                 }
 
                 calls.remove(id);
-                sink.onResult(id, response.code(), bytes, headers, url, null, null, true, protocol);
+                sink.onResult(id, response.code(), (body != null) ? body.bytes : null, (body != null) ? body.length : 0,
+                              headers, url, error, errorKind, true, protocol, path);
             }
         };
 

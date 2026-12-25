@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.1.0 — 2026-12-25
+
+Existing calls keep working, no changes are needed in a game.
+
+- `http2.request` returns a request id, `http2.cancel(id)` cancels the request: one callback with
+  `error_kind = "canceled"`, `sent` tells whether the server may have got it.
+- `options.path` streams the body to the disk off the main thread. It used to be held in memory in full, several times
+  over, and written by the main thread. Every download has a temporary file of its own; the target is replaced only on
+  success. A 50 MB download needs less than 16 MB of Java heap.
+- `options.report_progress` is native on Android and iOS, with `bytes_sent`, `bytes_received` and `bytes_total` like in
+  `http.request`. It used to send the request through `http.request`, without HTTP/2.
+- `options.max_response_size` limits the body after decompression, `error_kind = "too_large"`.
+- A body of known length takes half as much memory on Android: 50 MB fit into a 60 MB Java heap, 2.0 needed over 80 MB.
+  On iOS the body goes to the shared layer without a copy.
+- `range_start`, `range_end` and `document_size` are right for files over 2 GB.
+- Tests: the JNI layer under `-Xcheck:jni`, ThreadSanitizer, transport cases shared by Android and iOS.
+- The iOS side is built but has not been run yet, neither on macOS nor on a device.
+
 ## 2.0.3 — 2026-12-25
 
 - Android: a POST, or any method but GET, is no longer sent again when the server answers 503 with `Retry-After: 0`.
