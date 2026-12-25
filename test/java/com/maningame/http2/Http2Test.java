@@ -114,6 +114,33 @@ public final class Http2Test {
         return server;
     }
 
+    static MockWebServer server(Protocol protocol) throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.setProtocols(Arrays.asList(protocol));
+        server.start(InetAddress.getByName("127.0.0.1"), 0);
+        return server;
+    }
+
+    static Http2 client(Protocol protocol, int maxRequestsPerHost, CollectingSink sink) {
+        Http2.Config config = fastConfig();
+        config.maxRequestsPerHost = maxRequestsPerHost;
+        return new Http2(config, sink, new OkHttpClient.Builder().protocols(Arrays.asList(protocol)));
+    }
+
+    // "METHOD /path" of everything the server got
+    static List<String> received(MockWebServer s) throws Exception {
+        List<String> list = new ArrayList<>();
+
+        for (int i = 0, n = s.getRequestCount(); i < n; i++) {
+            RecordedRequest r = s.takeRequest();
+            list.add(r.getMethod() + " " + r.getUrl().encodedPath());
+        }
+
+        return list;
+    }
+
+    static final Protocol[] PROTOCOLS = { Protocol.HTTP_1_1, Protocol.H2_PRIOR_KNOWLEDGE };
+
     static MockResponse ok(String body) {
         return new MockResponse.Builder().body(body).build();
     }
@@ -130,6 +157,9 @@ public final class Http2Test {
     }
 
     public static void main(String[] args) throws Exception {
+        // Canceled calls are part of the tests, the mock server logs each as a warning
+        java.util.logging.Logger.getLogger("").setLevel(java.util.logging.Level.OFF);
+
         test("GET: status, body, url, protocol, sent", () -> {
             try (MockWebServer s = server()) {
                 s.enqueue(ok("hello"));
@@ -427,6 +457,232 @@ public final class Http2Test {
                 s.takeRequest();
                 checkEq(1, s.takeRequest().getConnectionIndex(), "second request on a new connection");
             }
+        });
+
+        test("503 with Retry-After: 0 is repeated for GET only", () -> {
+            for (Protocol p : PROTOCOLS) {
+                for (String method : new String[] { "POST", "PUT", "PATCH", "DELETE", "HEAD", "GET" }) {
+                    try (MockWebServer s = server(p)) {
+                        s.enqueue(new MockResponse.Builder().code(503).addHeader("Retry-After", "0").build());
+                        s.enqueue(ok(""));
+                        CollectingSink sink = new CollectingSink();
+                        byte[] body = Http2.requiresBody(method) ? utf8("x") : null;
+                        client(p, 16, sink).request(1, utf8(s.url("/a").toString()), utf8(method), null, body, 0);
+                        Result r = sink.take();
+                        boolean isGet = "GET".equals(method);
+
+                        checkEq(isGet ? 200 : 503, r.status, p + " " + method + " status");
+                        checkEq(isGet ? 2 : 1, s.getRequestCount(), p + " " + method + " requests");
+
+                        if (!isGet) {
+                            checkEq("0", r.headers.get("retry-after"), "the game sees Retry-After");
+                            check(!r.headers.toString().contains("hidden"), "no helper header");
+                        }
+                    }
+                }
+            }
+        });
+
+        test("408, 421, 429 with Retry-After: 0: POST is not repeated", () -> {
+            for (Protocol p : PROTOCOLS) {
+                for (int code : new int[] { 408, 421, 429 }) {
+                    try (MockWebServer s = server(p)) {
+                        s.enqueue(new MockResponse.Builder().code(code).addHeader("Retry-After", "0").build());
+                        s.enqueue(ok(""));
+                        CollectingSink sink = new CollectingSink();
+                        client(p, 16, sink).request(1, utf8(s.url("/a").toString()), utf8("POST"), null, utf8("x"), 0);
+
+                        checkEq(code, sink.take().status, p + " status");
+                        checkEq(1, s.getRequestCount(), p + " " + code + " requests");
+                    }
+                }
+            }
+        });
+
+        test("redirects: 301-303 turn POST into GET, 307 and 308 keep it", () -> {
+            for (Protocol p : PROTOCOLS) {
+                for (int code : new int[] { 301, 302, 303, 307, 308 }) {
+                    try (MockWebServer s = server(p)) {
+                        s.enqueue(new MockResponse.Builder().code(code).addHeader("Location", "/b").build());
+                        s.enqueue(new MockResponse.Builder().code(503).addHeader("Retry-After", "0").build());
+                        s.enqueue(ok("third"));
+                        CollectingSink sink = new CollectingSink();
+                        client(p, 16, sink).request(1, utf8(s.url("/a").toString()), utf8("POST"), null, utf8("x"), 0);
+
+                        checkEq(503, sink.take().status, p + " " + code + " status");
+                        checkEq(Arrays.asList("POST /a", (code < 307 ? "GET" : "POST") + " /b"), received(s),
+                                p + " " + code);
+                    }
+                }
+            }
+        });
+
+        test("redirect to a dead address: the POST was sent", () -> {
+            int port;
+
+            try (ServerSocket socket = new ServerSocket(0)) {
+                port = socket.getLocalPort();
+            }
+
+            for (String target : new String[] { "http://127.0.0.1:" + port + "/", "http://no-such-host.invalid/" }) {
+                try (MockWebServer s = server()) {
+                    s.enqueue(new MockResponse.Builder().code(307).addHeader("Location", target).build());
+                    CollectingSink sink = new CollectingSink();
+                    new Http2(fastConfig(), sink).request(1, utf8(s.url("/").toString()), utf8("POST"), null, utf8("x"), 0);
+                    Result r = sink.take();
+
+                    checkEq(target.contains("invalid") ? Http2.ERROR_DNS : Http2.ERROR_CONNECT, r.errorKind, "kind");
+                    check(r.sent, "sent before the redirect");
+                }
+            }
+        });
+
+        test("a queued call past its deadline is never sent", () -> {
+            for (Protocol p : PROTOCOLS) {
+                try (MockWebServer s = server(p)) {
+                    s.enqueue(new MockResponse.Builder().body("first").headersDelay(400, TimeUnit.MILLISECONDS).build());
+                    s.enqueue(ok("second"));
+                    CollectingSink sink = new CollectingSink();
+                    Http2 http = client(p, 1, sink);
+                    http.request(1, utf8(s.url("/first").toString()), utf8("GET"), null, null, 0);
+                    http.request(2, utf8(s.url("/second").toString()), utf8("POST"), null, utf8("x"), 100);
+
+                    checkEq(200, sink.take().status, "first");
+                    Result r = sink.take();
+                    checkEq(Http2.ERROR_TIMEOUT, r.errorKind, "kind");
+                    check(!r.sent, "not sent");
+                    checkEq(1, s.getRequestCount(), "requests");
+                }
+            }
+        });
+
+        test("cancel of a queued call: at once, not sent", () -> {
+            try (MockWebServer s = server()) {
+                s.enqueue(new MockResponse.Builder().body("first").headersDelay(400, TimeUnit.MILLISECONDS).build());
+                s.enqueue(ok("second"));
+                CollectingSink sink = new CollectingSink();
+                Http2 http = client(Protocol.HTTP_1_1, 1, sink);
+                http.request(1, utf8(s.url("/first").toString()), utf8("GET"), null, null, 0);
+                http.request(2, utf8(s.url("/second").toString()), utf8("POST"), null, utf8("x"), 0);
+
+                checkEq(false, http.cancel(2), "sent");
+                checkEq(false, http.cancel(2), "sent, canceled again");
+                checkEq(200, sink.take().status, "first");
+                checkEq(Http2.ERROR_CANCELED, sink.take().errorKind, "kind");
+                checkEq(1, s.getRequestCount(), "requests");
+                checkEq(true, http.cancel(2), "unknown id: may have been sent");
+            }
+        });
+
+        test("cancel in a slow DNS lookup: at once, not sent", () -> {
+            try (MockWebServer s = server()) {
+                s.enqueue(ok("x"));
+                CollectingSink sink = new CollectingSink();
+                Dns dns = host -> {
+                    try {
+                        Thread.sleep(400);
+                    } catch (InterruptedException e) {
+                        throw new UnknownHostException("interrupted");
+                    }
+                    return Arrays.asList(InetAddress.getByName("127.0.0.1"));
+                };
+                Http2 http = new Http2(fastConfig(), sink, new OkHttpClient.Builder().dns(dns));
+                http.request(1, utf8("http://slow.test:" + s.getPort() + "/"), utf8("POST"), null, utf8("x"), 0);
+                Thread.sleep(100);
+                long start = System.nanoTime();
+                checkEq(false, http.cancel(1), "sent");
+                check(System.nanoTime() - start < 100_000_000L, "cancel does not wait for DNS");
+                checkEq(false, sink.take().sent, "sent in the result");
+                checkEq(0, s.getRequestCount(), "requests");
+            }
+        });
+
+        test("cancel while sending and while reading: sent", () -> {
+            try (ServerSocket silent = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+                 MockWebServer s = server()) {
+                CollectingSink sink = new CollectingSink();
+                Http2 http = new Http2(fastConfig(), sink);
+                http.request(1, utf8("http://127.0.0.1:" + silent.getLocalPort() + "/"), utf8("POST"), null,
+                             new byte[16 << 20], 0);
+                s.enqueue(new MockResponse.Builder().body("0123456789").throttleBody(1, 1, TimeUnit.SECONDS).build());
+                http.request(2, utf8(s.url("/").toString()), utf8("GET"), null, null, 0);
+                Thread.sleep(300);
+
+                for (int id = 1; id <= 2; id++) {
+                    checkEq(true, http.cancel(id), "sent " + id);
+                    Result r = sink.take();
+                    checkEq((long) id, r.id, "id");
+                    checkEq(Http2.ERROR_CANCELED, r.errorKind, "kind " + id);
+                    check(r.sent, "sent in the result " + id);
+                }
+            }
+        });
+
+        test("cancel race: a call reported as not sent never arrives", () -> {
+            for (Protocol p : PROTOCOLS) {
+                try (MockWebServer s = server(p)) {
+                    s.setDispatcher(new mockwebserver3.Dispatcher() {
+                        @Override
+                        public MockResponse dispatch(RecordedRequest request) {
+                            return ok("x");
+                        }
+                    });
+                    CollectingSink sink = new CollectingSink();
+                    Http2 http = client(p, 8, sink);
+                    java.util.Set<String> notSent = new java.util.HashSet<>();
+                    java.util.Random random = new java.util.Random(1);
+                    int count = 1500;
+
+                    for (int id = 1; id <= count; id++) {
+                        http.request(id, utf8(s.url("/" + id).toString()), utf8("POST"), null, utf8("x"), 0);
+                        int victim = Math.max(1, id - random.nextInt(12));
+
+                        if (!http.cancel(victim)) {
+                            notSent.add("POST /" + victim);
+                        }
+                    }
+
+                    java.util.Set<Long> ids = new java.util.HashSet<>();
+
+                    for (int i = 0; i < count; i++) {
+                        check(ids.add(sink.take().id), "one result per call");
+                    }
+
+                    Thread.sleep(100);
+                    check(sink.results.isEmpty(), "no extra results");
+                    check(notSent.size() > 50 && notSent.size() < count, "both outcomes seen: " + notSent.size());
+
+                    for (String line : received(s)) {
+                        check(!notSent.contains(line), p + ": reported as not sent, but arrived: " + line);
+                    }
+                }
+            }
+        });
+
+        test("an exception inside OkHttp is a failure, not a crash", () -> {
+            List<Throwable> uncaught = java.util.Collections.synchronizedList(new ArrayList<>());
+            Thread.setDefaultUncaughtExceptionHandler((t, e) -> uncaught.add(e));
+            CollectingSink sink = new CollectingSink();
+            Error[] memory = { null };
+            Dns dns = host -> {
+                if (memory[0] != null) {
+                    throw memory[0];
+                }
+                throw new SecurityException("missing INTERNET permission");
+            };
+            Http2 http = new Http2(fastConfig(), sink, new OkHttpClient.Builder().dns(dns));
+            http.request(1, utf8("http://a.test/"), utf8("GET"), null, null, 0);
+            Result r = sink.take();
+            checkEq(Http2.ERROR_IO, r.errorKind, "kind");
+            check(r.error.contains("INTERNET"), r.error);
+            check(!r.sent, "not sent");
+
+            memory[0] = new OutOfMemoryError("Java heap space");
+            http.request(2, utf8("http://a.test/"), utf8("GET"), null, null, 0);
+            checkEq(Http2.ERROR_MEMORY, sink.take().errorKind, "out of memory kind");
+            Thread.sleep(100);
+            checkEq(0, uncaught.size(), "uncaught exceptions");
+            Thread.setDefaultUncaughtExceptionHandler(null);
         });
 
         System.out.println(passed + " tests passed");

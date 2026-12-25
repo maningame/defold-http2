@@ -55,8 +55,8 @@ check_jni() {
 check_jni Http2Bridge nativeResult "$(grep -oP 'native_method.signature = \(char\*\)"\K[^"]+' "$CPP")"
 check_jni Http2Bridge create "$(grep -oP 'GetStaticMethodID\(bridge, "create", "\K[^"]+' "$CPP")"
 
-for method in request cancelAll evictIdle; do
-  check_jni Http2 "$method" "$(grep -oP "GetMethodID\\(http2_class, \"$method\", \"\\K[^\"]+" "$CPP")"
+for method in request cancel cancelAll evictIdle; do
+  check_jni Http2 "$method" "$(grep -oP "GetMethod\\(env, http2_class, \"$method\", \"\\K[^\"]+" "$CPP")"
 done
 
 grep -q 'LoadClass(env, "com.maningame.http2.Http2Bridge")' "$CPP" || { echo "JNI mismatch: Http2Bridge class name"; JNI_OK=0; }

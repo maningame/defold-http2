@@ -19,7 +19,7 @@ struct Http2Delivery
     dmScript::LuaCallbackInfo* m_Callback;
     char*                      m_Path;      // options.path, 0 if none
     char*                      m_Label;     // "METHOD url" for the log, 0 if logging is off
-    uint64_t                   m_StartTime; // dmTime::GetTime() at the request
+    uint64_t                   m_StartTime; // dmTime::GetMonotonicTime() at the request
     Http2Result                m_Result;
 };
 
@@ -33,6 +33,10 @@ struct Http2Request
     char*                      m_Path;
     char*                      m_Label;
     uint64_t                   m_StartTime;
+    uint64_t                   m_Deadline;  // 0 for none
+    // Set when the shared layer gave up on the request ("timeout"), 0 otherwise.
+    // Whatever the platform delivers afterwards becomes a failure of this kind
+    const char*                m_AbortKind;
 };
 
 struct Http2Queue
@@ -61,13 +65,18 @@ void Http2_Queue_Create(Http2Queue* queue);
 // its lua state is still alive
 void Http2_Queue_Destroy(Http2Queue* queue, Http2DeliveryFn fn, void* ctx);
 // Stores an in flight request and returns its id, 0 if the queue is closed.
-// The queue takes ownership of path and label
-uint64_t Http2_Queue_AddRequest(Http2Queue* queue, dmScript::LuaCallbackInfo* callback, char* path, char* label);
+// The queue takes ownership of path and label. The request expires timeout_us
+// after this call, 0 for never
+uint64_t Http2_Queue_AddRequest(Http2Queue* queue, dmScript::LuaCallbackInfo* callback, char* path, char* label, uint64_t timeout_us);
+// Marks every request past its deadline as timed out and appends their ids.
+// Each of them is marked once
+void Http2_Queue_MarkExpired(Http2Queue* queue, uint64_t now, dmArray<uint64_t>& ids);
 // Resolves the request id and moves the result (by value) into the queue.
 // Returns false if the id is unknown (already delivered, or the request
 // belongs to a destroyed lua state) or if the queue is closed; the result is
-// then left untouched for the caller to free
-bool Http2_Queue_PushResult(Http2Queue* queue, uint64_t id, const Http2Result* result);
+// then left untouched for the caller to free.
+// The result of an aborted request is turned into its failure first
+bool Http2_Queue_PushResult(Http2Queue* queue, uint64_t id, Http2Result* result);
 // Hands every queued result to fn, on the main thread
 void Http2_Queue_Flush(Http2Queue* queue, Http2DeliveryFn fn, void* ctx);
 

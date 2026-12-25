@@ -34,6 +34,8 @@ void TestLog(const char* level, const char* format, ...)
     g_Logs += std::string(level) + ": " + buffer + "\n";
 }
 
+namespace dmTime { std::atomic<uint64_t> g_Offset(0); }
+
 struct ConfigFile
 {
     std::map<std::string, std::string> m_Values;
@@ -175,6 +177,9 @@ static bool g_PlatformAvailable = true;
 static int  g_PlatformInitCount = 0;
 static int  g_CancelAllCount = 0;
 static std::vector<bool> g_ActivateEvents;
+static std::vector<uint64_t> g_Canceled;
+static Http2CancelResult g_CancelResult = HTTP2_CANCEL_SENT;
+static bool g_CancelDelivers = false;
 
 bool Http2Platform_Initialize(HConfigFile config, const Http2Settings* settings)
 {
@@ -204,6 +209,25 @@ void Http2Platform_Request(const Http2PlatformRequest* request)
         result.m_ErrorKind = Http2_StrDup("invalid_request");
         Http2_DeliverResult(request->m_Id, &result);
     }
+}
+
+// test.on_cancel(mode, is_delivering): what the platform answers. A delivering
+// platform reports the cancelation itself first, like the OkHttp thread that
+// wins the race against the main thread
+Http2CancelResult Http2Platform_Cancel(uint64_t id)
+{
+    g_Canceled.push_back(id);
+
+    if (g_CancelDelivers)
+    {
+        Http2Result result;
+        result.m_Error = Http2_StrDup("Canceled");
+        result.m_ErrorKind = Http2_StrDup("canceled");
+        result.m_Sent = g_CancelResult != HTTP2_CANCEL_NOT_SENT;
+        Http2_DeliverResult(id, &result);
+    }
+
+    return g_CancelResult;
 }
 
 void Http2Platform_CancelAll()
@@ -376,6 +400,34 @@ static int Test_UpdateLimited(lua_State* L)
     g_TestExtension.m_Update(&g_Params);
     g_AllocLimit = 0;
     return 0;
+}
+
+static int Test_Advance(lua_State* L)
+{
+    dmTime::g_Offset += (uint64_t)(luaL_checknumber(L, 1) * 1000.0);
+    return 0;
+}
+
+static int Test_OnCancel(lua_State* L)
+{
+    const char* mode = luaL_checkstring(L, 1);
+    g_CancelResult = strcmp(mode, "not_sent") == 0 ? HTTP2_CANCEL_NOT_SENT
+        : strcmp(mode, "pending") == 0 ? HTTP2_CANCEL_PENDING : HTTP2_CANCEL_SENT;
+    g_CancelDelivers = lua_toboolean(L, 2) != 0;
+    return 0;
+}
+
+// Ids passed to the platform cancel since the last call
+static int Test_Canceled(lua_State* L)
+{
+    lua_newtable(L);
+    for (size_t i = 0; i < g_Canceled.size(); ++i)
+    {
+        lua_pushnumber(L, (lua_Number)g_Canceled[i]);
+        lua_rawseti(L, -2, (int)i + 1);
+    }
+    g_Canceled.clear();
+    return 1;
 }
 
 static int Test_Instance(lua_State* L)
@@ -619,6 +671,9 @@ static const luaL_Reg TEST_FUNCTIONS[] = {
     {"update", Test_Update},
     {"update_limited", Test_UpdateLimited},
     {"instance", Test_Instance},
+    {"advance", Test_Advance},
+    {"on_cancel", Test_OnCancel},
+    {"canceled", Test_Canceled},
     {"event", Test_Event},
     {"requests", Test_Requests},
     {"deliver", Test_Deliver},

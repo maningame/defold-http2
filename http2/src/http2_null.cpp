@@ -21,6 +21,11 @@ void Http2Platform_Request(const Http2PlatformRequest* request)
     Http2_DeliverResult(request->m_Id, &result);
 }
 
+Http2CancelResult Http2Platform_Cancel(uint64_t id)
+{
+    return HTTP2_CANCEL_SENT;
+}
+
 void Http2Platform_CancelAll()
 {
 }

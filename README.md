@@ -29,7 +29,7 @@ platform checks.
 Add to `game.project` → **Project → Dependencies**, then **Project → Fetch Libraries**:
 
 ```ini
-https://github.com/maningame/defold-http2/archive/refs/tags/2.0.2.zip
+https://github.com/maningame/defold-http2/archive/refs/tags/2.0.3.zip
 ```
 
 ## Quick start
@@ -83,7 +83,7 @@ The response has the fields of `http.request` and three more:
 | `range_start`, `range_end`, `document_size` | from `Content-Range`, otherwise the whole body |
 | `error` | error text, only on failure |
 | `error_kind` | only on failure: `dns`, `connect`, `timeout`, `ssl`, `io`, `canceled`, `invalid_request`, `file`, `memory` |
-| `sent` | `false` if the request never reached the network, so repeating it is safe |
+| `sent` | `false` only when no attempt and no redirect of the request was sent, so repeating it is safe. `true` also when that is not certain |
 | `protocol` | `h2`, `http/1.1`, `h3` (iOS) |
 
 `error_kind`, `sent` and `protocol` come from the native transports only and are absent when the call went to
@@ -91,7 +91,7 @@ The response has the fields of `http.request` and three more:
 
 | Option | |
 |---|---|
-| `timeout` | limit of the **whole** request in seconds, default `network.http_timeout` (0 = none) |
+| `timeout` | limit of the **whole** request in seconds, from the call on: waiting in the queue, DNS, connecting, sending and reading. Default `network.http_timeout` (0 = none) |
 | `path` | save the body to this file, through a temporary file, for status 200 only |
 | `report_progress`, `proxy` | the request goes to `http.request`, which implements them |
 | `ignore_cache`, `chunked_transfer` | ignored: there is no HTTP cache, the transport picks the encoding |
@@ -100,9 +100,18 @@ Editor hints: `http2/api/http2.script_api`. Every call on one screen: `example/`
 
 ## How it differs from http.request
 
-- **Only GET is retried silently.** OkHttp repeats a request whose pooled connection broke after sending; for POST
-  and other methods that is turned off, because the server may already have executed the first attempt. Such a
-  failure comes back as `status = 0` with `sent = true`, and the game decides whether to repeat.
+- **POST is not retried silently.** OkHttp repeats a request whose pooled connection broke after sending, or that got
+  503 with `Retry-After: 0`. Here only GET keeps that; for other methods the server may already have executed the
+  first attempt. A broken connection comes back as `status = 0` with `sent = true`, a 503 as it is, and the game
+  decides whether to repeat. On iOS the system may still repeat methods HTTP calls idempotent, PUT and DELETE among
+  them ([Apple QA1941](https://developer.apple.com/library/archive/qa/qa1941/_index.html)). No client can promise
+  that the server executes an action once: use an idempotency key for purchases and the like.
+- **Redirects are followed**, unlike in `http.request`. 301, 302 and 303 turn a POST into a GET; 307 and 308 send it
+  again, with its body, to the new address, because the server asked for that.
+- **Headers go along with a redirect, to another host too.** On Android only `Authorization` is removed then; a token
+  in a header of your own reaches the new host. Redirect only to hosts you trust.
+- **A timeout is delivered by the extension update**, so it is as precise as a frame. While the app is in the
+  background nothing is delivered; on Android a request that is overdue by then is not sent.
 - **Content-Type is whatever the game sets.** Without the header the body goes untyped on Android, like with
   `http.request`; iOS adds `application/x-www-form-urlencoded` itself.
 - **Compression is automatic.** Don't set `Accept-Encoding` yourself: OkHttp then leaves the body compressed.
@@ -127,12 +136,13 @@ Editor hints: `http2/api/http2.script_api`. Every call on one screen: `example/`
 
 ## Tests
 
-- `test/run-java-tests.sh`: the Java side on the JVM against MockWebServer, 17 cases (no repeat of POST, whole-call
-  timeout, error kinds, binary bodies, HTTP/2), plus a check that the JNI names and signatures in the C++ code match
+- `test/run-java-tests.sh`: the Java side on the JVM against MockWebServer, 27 cases (no repeat of POST, redirects,
+  deadlines, canceling at every stage, error kinds, binary bodies; HTTP/1.1 and HTTP/2), plus a check that the JNI names and signatures in the C++ code match
   the compiled classes.
-- `test/run-native-tests.sh`: the shared C++ layer on Lua 5.1 under ASan and UBSan, 21 cases (delivery, ownership of
+- `test/run-native-tests.sh`: the shared C++ layer on Lua 5.1 under ASan and UBSan, 26 cases (delivery, timeouts, ownership of
   callbacks across `sys.reboot`, 2000 results from 4 threads, `options.path`, forwarding to `http.request`, app focus
   events, a body over the Lua memory limit), twice: on the extension declaration and engine events of Defold 1.14.2 and on those of 1.12.4–1.14.1.
+- The iOS transport is built for every release, but has not been run on a device yet.
 - In the engine: run this project with `--config=test.exit=1`, exit code 0 means every request in `example/`
   passed, on headless Linux on Defold 1.14.1 and 1.14.2. Builds checked on Defold 1.12.4, 1.13.0, 1.14.1 and 1.14.2
   for Android and iOS.

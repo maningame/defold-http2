@@ -14,7 +14,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.net.ssl.SSLException;
 
@@ -22,8 +21,8 @@ import okhttp3.Call;
 import okhttp3.Callback;
 import okhttp3.ConnectionPool;
 import okhttp3.Dispatcher;
-import okhttp3.EventListener;
 import okhttp3.Headers;
+import okhttp3.Interceptor;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -62,6 +61,7 @@ public final class Http2 {
     public static final String ERROR_IO = "io";
     public static final String ERROR_CANCELED = "canceled";
     public static final String ERROR_INVALID_REQUEST = "invalid_request";
+    public static final String ERROR_MEMORY = "memory";
 
     public static final class Config {
         public long connectTimeoutMs = 10_000;
@@ -73,19 +73,102 @@ public final class Http2 {
         public long pingIntervalMs = 30_000;
     }
 
-    // Per call state, reachable from the shared EventListener through the request tag
+    // Per call state, reachable from the interceptors through the request tag.
+    // Every attempt and every redirect of a call passes trySend() with the
+    // connection ready and nothing written yet, so "not sent" is a promise:
+    // after abandon() has returned false no byte of the request can go out
     private static final class CallState {
-        final AtomicBoolean isSent = new AtomicBoolean(false);
+        private final long startNanos = System.nanoTime();
+        private final long timeoutNanos;
+        private boolean isSent = false;
+        private boolean isAbandoned = false;
+
+        CallState(long timeoutMs) {
+            this.timeoutNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(0, timeoutMs));
+        }
+
+        synchronized void trySend() throws IOException {
+            if (isAbandoned) {
+                throw new IOException("Canceled");
+            }
+
+            // The shared C++ layer keeps the deadline. It sleeps with the app in
+            // the background, and an overdue request must not go out then either
+            if (timeoutNanos > 0 && System.nanoTime() - startNanos >= timeoutNanos) {
+                throw new InterruptedIOException("timeout");
+            }
+
+            isSent = true;
+        }
+
+        synchronized boolean abandon() {
+            isAbandoned = true;
+
+            return isSent;
+        }
+
+        synchronized boolean isSent() {
+            return isSent;
+        }
     }
 
-    private static final EventListener EVENTS = new EventListener() {
+    // OkHttp reports an exception other than IOException and then throws it out
+    // of its thread, which ends an Android app
+    private static final Interceptor GUARD = new Interceptor() {
         @Override
-        public void requestHeadersStart(Call call) {
-            CallState state = call.request().tag(CallState.class);
+        public Response intercept(Chain chain) throws IOException {
+            try {
+                return chain.proceed(chain.request());
+            } catch (IOException e) {
+                throw e;
+            } catch (Throwable e) {
+                throw new IOException(e.toString(), e);
+            }
+        }
+    };
+
+    private static final Interceptor SEND_GATE = new Interceptor() {
+        @Override
+        public Response intercept(Chain chain) throws IOException {
+            CallState state = chain.request().tag(CallState.class);
 
             if (state != null) {
-                state.isSent.set(true);
+                state.trySend();
             }
+
+            return chain.proceed(chain.request());
+        }
+    };
+
+    // OkHttp repeats any request, POST included, when the server answers 503
+    // with "Retry-After: 0", and retryOnConnectionFailure does not stop it. The
+    // header is renamed on its way through OkHttp's retry logic and restored
+    // for the game. RequestBody.isOneShot() would not do: it leaves out requests
+    // without a body and turns off 307 and 308 redirects
+    private static final String RETRY_AFTER = "Retry-After";
+    private static final String HIDDEN_RETRY_AFTER = "X-Http2-Hidden-Retry-After";
+
+    private static Response renameHeader(Response response, String from, String to) {
+        String value = response.header(from);
+
+        if (response.code() != 503 || value == null) {
+            return response;
+        }
+
+        return response.newBuilder().removeHeader(from).header(to, value).build();
+    }
+
+    private static final Interceptor HIDE_RETRY_AFTER = new Interceptor() {
+        @Override
+        public Response intercept(Chain chain) throws IOException {
+            return renameHeader(chain.proceed(chain.request()), RETRY_AFTER, HIDDEN_RETRY_AFTER);
+        }
+    };
+
+    private static final Interceptor RESTORE_RETRY_AFTER = new Interceptor() {
+        @Override
+        public Response intercept(Chain chain) throws IOException {
+            return renameHeader(chain.proceed(chain.request()), HIDDEN_RETRY_AFTER, RETRY_AFTER);
         }
     };
 
@@ -93,7 +176,7 @@ public final class Http2 {
     // GET requests keep OkHttp's silent retry on a broken connection. Every
     // other method goes through a client without it: the server may already
     // have executed the first attempt, and only the game knows whether a
-    // repeat is safe. Both clients share one pool and one dispatcher
+    // repeat is safe. Redirects are followed by both. Both clients share one pool and one dispatcher
     private final OkHttpClient retryClient;
     private final OkHttpClient noRetryClient;
     private final Map<Long, Call> calls = new ConcurrentHashMap<>();
@@ -121,12 +204,15 @@ public final class Http2 {
             .readTimeout(config.readTimeoutMs, TimeUnit.MILLISECONDS)
             .writeTimeout(config.writeTimeoutMs, TimeUnit.MILLISECONDS)
             .pingInterval(config.pingIntervalMs, TimeUnit.MILLISECONDS)
-            .eventListener(EVENTS)
+            .addInterceptor(GUARD)
+            .addNetworkInterceptor(SEND_GATE)
             .retryOnConnectionFailure(true)
             .build();
 
         this.noRetryClient = retryClient.newBuilder()
             .retryOnConnectionFailure(false)
+            .addInterceptor(RESTORE_RETRY_AFTER)
+            .addNetworkInterceptor(HIDE_RETRY_AFTER)
             .build();
     }
 
@@ -144,7 +230,22 @@ public final class Http2 {
         return (message != null) ? message : e.getClass().getName();
     }
 
+    private static boolean isOutOfMemory(Throwable e) {
+        // The limit guards against a cycle of causes
+        for (int i = 0; e != null && i < 8; i++, e = e.getCause()) {
+            if (e instanceof OutOfMemoryError) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     static String errorKind(Throwable e, boolean isCanceled) {
+        if (isOutOfMemory(e)) {
+            return ERROR_MEMORY;
+        }
+
         if (e instanceof UnknownHostException) {
             return ERROR_DNS;
         }
@@ -217,7 +318,18 @@ public final class Http2 {
     }
 
     private void fail(long id, String url, Throwable e, String kind, boolean isSent) {
-        sink.onResult(id, 0, null, null, utf8(url), utf8(errorMessage(e)), kind, isSent, null);
+        byte[] urlBytes = null;
+        byte[] error = null;
+
+        // With no memory left even for the texts the game still gets its callback
+        try {
+            urlBytes = utf8(url);
+            error = utf8(errorMessage(e));
+        } catch (OutOfMemoryError ignored) {
+            kind = ERROR_MEMORY;
+        }
+
+        sink.onResult(id, 0, null, null, urlBytes, error, kind, isSent, null);
     }
 
     /**
@@ -230,7 +342,7 @@ public final class Http2 {
     public void request(final long id, byte[] url, byte[] method, byte[] headers, byte[] body, long timeoutMs) {
         final String urlText = utf8(url);
         final String methodText = utf8(method);
-        final CallState state = new CallState();
+        final CallState state = new CallState(timeoutMs);
         Request request;
 
         try {
@@ -280,34 +392,45 @@ public final class Http2 {
         } catch (Exception e) {
             fail(id, urlText, e, ERROR_INVALID_REQUEST, false);
             return;
+        } catch (OutOfMemoryError e) {
+            fail(id, urlText, e, ERROR_MEMORY, false);
+            return;
         }
 
         OkHttpClient client = "GET".equals(methodText) ? retryClient : noRetryClient;
         final Call call = client.newCall(request);
 
+        // Counts from the moment the call leaves the queue, so it only backs up
+        // the deadline of the shared C++ layer
         if (timeoutMs > 0) {
             call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS);
         }
 
         calls.put(id, call);
 
-        call.enqueue(new Callback() {
+        Callback callback = new Callback() {
             @Override
             public void onFailure(Call call, IOException e) {
                 calls.remove(id);
-                fail(id, urlText, e, errorKind(e, call.isCanceled()), state.isSent.get());
+                fail(id, urlText, e, errorKind(e, call.isCanceled()), state.isSent());
             }
 
             @Override
             public void onResponse(Call call, Response response) {
                 byte[] bytes;
+                byte[] headers;
+                byte[] url;
+                String protocol;
 
                 // A body that breaks off halfway is a failed request, not a
-                // short success: status 0 and the error, like a connection failure
-                // Throwable, not only IOException: an OutOfMemoryError on a huge
-                // body would otherwise skip the result and kill the OkHttp thread
+                // short success: status 0 and the error, like a connection failure.
+                // Throwable, not only IOException: an OutOfMemoryError anywhere
+                // here would otherwise skip the result and kill the OkHttp thread
                 try (ResponseBody responseBody = response.body()) {
                     bytes = responseBody.bytes();
+                    headers = encodeHeaders(response.headers());
+                    url = utf8(response.request().url().toString());
+                    protocol = response.protocol().toString();
                 } catch (Throwable e) {
                     calls.remove(id);
                     fail(id, urlText, e, errorKind(e, call.isCanceled()), true);
@@ -315,23 +438,50 @@ public final class Http2 {
                 }
 
                 calls.remove(id);
-                sink.onResult(id,
-                              response.code(),
-                              bytes,
-                              encodeHeaders(response.headers()),
-                              utf8(response.request().url().toString()),
-                              null,
-                              null,
-                              true,
-                              response.protocol().toString());
+                sink.onResult(id, response.code(), bytes, headers, url, null, null, true, protocol);
             }
-        });
+        };
+
+        // A new thread may not get memory: OkHttp passes that error on to here
+        // without a result
+        try {
+            call.enqueue(callback);
+        } catch (Throwable e) {
+            boolean isSent = state.abandon();
+
+            call.cancel();
+            calls.remove(id);
+            fail(id, urlText, e, errorKind(e, false), isSent);
+        }
+    }
+
+    /**
+     * Cancels one call. Its result still arrives, as canceled, but maybe much
+     * later: a queued call waits for its turn, one in DNS for the resolver.
+     *
+     * @return false if the request was not sent and never will be, true if it
+     *         was sent or may have been
+     */
+    public boolean cancel(long id) {
+        Call call = calls.get(id);
+
+        // Finished a moment ago, the result is on its way
+        if (call == null) {
+            return true;
+        }
+
+        CallState state = call.request().tag(CallState.class);
+        boolean isSent = state == null || state.abandon();
+
+        call.cancel();
+
+        return isSent;
     }
 
     /** Cancels every call in flight (extension finalize). Their results still arrive, as canceled */
     public void cancelAll() {
-        for (Call call : calls.values()) {
-            call.cancel();
+        for (Long id : calls.keySet()) {
+            cancel(id);
         }
     }
 

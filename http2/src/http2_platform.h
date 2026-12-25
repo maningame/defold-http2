@@ -66,7 +66,14 @@ struct Http2PlatformRequest
     uint32_t    m_HeadersLength;
     const char* m_Body;             // may be 0
     uint32_t    m_BodyLength;
-    uint32_t    m_TimeoutMs;        // whole call, 0 = no limit
+    uint32_t    m_TimeoutMs;        // whole call, 0 = no limit. The shared layer enforces it, see http2_queue.h
+};
+
+enum Http2CancelResult
+{
+    HTTP2_CANCEL_NOT_SENT,
+    HTTP2_CANCEL_SENT,      // it was sent, or it may have been
+    HTTP2_CANCEL_PENDING,
 };
 
 // Platform transport (OkHttp on Android, NSURLSession on iOS, none elsewhere).
@@ -78,6 +85,10 @@ bool        Http2Platform_Initialize(HConfigFile config, const Http2Settings* se
 // Starts a request. Its result must reach Http2_DeliverResult exactly once,
 // also when the request cannot be built
 void        Http2Platform_Request(const Http2PlatformRequest* request);
+// Stops one request. After HTTP2_CANCEL_NOT_SENT the platform guarantees that
+// the request will never reach the server. HTTP2_CANCEL_PENDING: the platform
+// delivers the result itself, right away, and that result carries `sent`
+Http2CancelResult Http2Platform_Cancel(uint64_t id);
 // Cancels every request in flight (lua state finalize)
 void        Http2Platform_CancelAll();
 // App focus changes: pooled connections may be dead after the background

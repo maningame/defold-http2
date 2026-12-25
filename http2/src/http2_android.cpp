@@ -23,6 +23,7 @@ struct Http2Android
     Http2Android()
     : m_Http2(0)
     , m_Request(0)
+    , m_Cancel(0)
     , m_CancelAll(0)
     , m_EvictIdle(0)
     , m_DeactivatedAt(0)
@@ -31,6 +32,7 @@ struct Http2Android
 
     jobject   m_Http2;          // global ref, kept for the whole process
     jmethodID m_Request;
+    jmethodID m_Cancel;
     jmethodID m_CancelAll;
     jmethodID m_EvictIdle;
     uint64_t  m_DeactivatedAt;
@@ -114,9 +116,21 @@ static jbyteArray NewBytes(JNIEnv* env, const char* data, uint32_t length)
         return 0;
     }
 
+    // A java array is limited to INT32_MAX elements
+    if (length > 0x7fffffffu)
+    {
+        return 0;
+    }
+
     jbyteArray array = env->NewByteArray((jsize)length);
 
-    if (array != 0 && length > 0)
+    // Cleared here: the caller goes on with the next jni call
+    if (CheckJavaException(env) || array == 0)
+    {
+        return 0;
+    }
+
+    if (length > 0)
     {
         env->SetByteArrayRegion(array, 0, (jsize)length, (const jbyte*)data);
     }
@@ -141,8 +155,8 @@ static void JNICALL NativeResult(JNIEnv* env, jclass, jlong id, jint status, jby
     result.m_Sent = sent == JNI_TRUE;
     result.m_Protocol = CopyAsciiString(env, protocol);
 
-    // A body that could not be copied must not look like an empty success
-    if (body != 0 && result.m_Body == 0)
+    // A body or headers that could not be copied must not look like an empty success
+    if ((body != 0 && result.m_Body == 0) || (headers != 0 && result.m_Headers == 0))
     {
         Http2_FreeResult(&result);
         result.m_Error = Http2_StrDup("Out of memory");
@@ -153,13 +167,21 @@ static void JNICALL NativeResult(JNIEnv* env, jclass, jlong id, jint status, jby
     Http2_DeliverResult((uint64_t)id, &result);
 }
 
-static void DeliverError(uint64_t id, const char* error)
+static void DeliverError(uint64_t id, const char* error, const char* kind, bool is_sent)
 {
     Http2Result result;
     result.m_Error = Http2_StrDup(error);
-    result.m_ErrorKind = Http2_StrDup("invalid_request");
+    result.m_ErrorKind = Http2_StrDup(kind);
+    result.m_Sent = is_sent;
 
     Http2_DeliverResult(id, &result);
+}
+
+static jmethodID GetMethod(JNIEnv* env, jclass cls, const char* name, const char* signature)
+{
+    jmethodID method = env->GetMethodID(cls, name, signature);
+
+    return CheckJavaException(env) ? 0 : method;
 }
 
 // Every jni result is checked: a null jmethodID or a pending exception would
@@ -214,14 +236,16 @@ static bool InitializeJava(JNIEnv* env, const Http2Settings* s)
         return false;
     }
 
+    // Each lookup clears its exception before the next jni call
     jclass http2_class = env->GetObjectClass(http2);
-    jmethodID request = env->GetMethodID(http2_class, "request", "(J[B[B[B[BJ)V");
-    jmethodID cancel_all = env->GetMethodID(http2_class, "cancelAll", "()V");
-    jmethodID evict_idle = env->GetMethodID(http2_class, "evictIdle", "()V");
+    jmethodID request = GetMethod(env, http2_class, "request", "(J[B[B[B[BJ)V");
+    jmethodID cancel = GetMethod(env, http2_class, "cancel", "(J)Z");
+    jmethodID cancel_all = GetMethod(env, http2_class, "cancelAll", "()V");
+    jmethodID evict_idle = GetMethod(env, http2_class, "evictIdle", "()V");
 
     env->DeleteLocalRef(http2_class);
 
-    if (CheckJavaException(env) || request == 0 || cancel_all == 0 || evict_idle == 0)
+    if (request == 0 || cancel == 0 || cancel_all == 0 || evict_idle == 0)
     {
         dmLogError("http2: failed to find the com.maningame.http2.Http2 methods");
         env->DeleteLocalRef(http2);
@@ -230,6 +254,7 @@ static bool InitializeJava(JNIEnv* env, const Http2Settings* s)
 
     g_Android.m_Http2 = env->NewGlobalRef(http2);
     g_Android.m_Request = request;
+    g_Android.m_Cancel = cancel;
     g_Android.m_CancelAll = cancel_all;
     g_Android.m_EvictIdle = evict_idle;
 
@@ -268,38 +293,63 @@ void Http2Platform_Request(const Http2PlatformRequest* request)
     dmAndroid::ThreadAttacher thread_attacher;
     JNIEnv* env = thread_attacher.GetEnv();
 
+    if (env == 0)
+    {
+        DeliverError(request->m_Id, "Failed to attach the thread to the java machine", "io", false);
+        return;
+    }
+
     jbyteArray url = NewBytes(env, request->m_Url, request->m_UrlLength);
     jbyteArray method = NewBytes(env, request->m_Method, request->m_MethodLength);
     jbyteArray headers = NewBytes(env, request->m_Headers, request->m_HeadersLength);
     jbyteArray body = request->m_BodyLength > 0 ? NewBytes(env, request->m_Body, request->m_BodyLength) : 0;
 
-    bool is_converted = !CheckJavaException(env)
-        && url != 0
+    bool is_converted = url != 0
         && method != 0
         && (request->m_Headers == 0 || headers != 0)
         && (request->m_BodyLength == 0 || body != 0);
 
     if (is_converted)
     {
-        // Http2.request never throws for bad input: it reports it as a result.
-        // Only an unexpected failure (out of memory) is left to catch here
+        // Http2.request reports bad input and failures as a result. An
+        // exception here is out of memory; whether the call has started is unknown
         env->CallVoidMethod(g_Android.m_Http2, g_Android.m_Request, (jlong)request->m_Id,
                             url, method, headers, body, (jlong)request->m_TimeoutMs);
 
         if (CheckJavaException(env))
         {
-            DeliverError(request->m_Id, "Failed to start the request");
+            DeliverError(request->m_Id, "Failed to start the request", "memory", true);
         }
     }
     else
     {
-        DeliverError(request->m_Id, "Failed to convert the request arguments");
+        DeliverError(request->m_Id, "Not enough memory for the request", "memory", false);
     }
 
     if (url) env->DeleteLocalRef(url);
     if (method) env->DeleteLocalRef(method);
     if (headers) env->DeleteLocalRef(headers);
     if (body) env->DeleteLocalRef(body);
+}
+
+Http2CancelResult Http2Platform_Cancel(uint64_t id)
+{
+    dmAndroid::ThreadAttacher thread_attacher;
+    JNIEnv* env = thread_attacher.GetEnv();
+
+    if (env == 0 || g_Android.m_Http2 == 0)
+    {
+        return HTTP2_CANCEL_SENT;
+    }
+
+    jboolean is_sent = env->CallBooleanMethod(g_Android.m_Http2, g_Android.m_Cancel, (jlong)id);
+
+    if (CheckJavaException(env) || is_sent == JNI_TRUE)
+    {
+        return HTTP2_CANCEL_SENT;
+    }
+
+    return HTTP2_CANCEL_NOT_SENT;
 }
 
 void Http2Platform_CancelAll()
@@ -311,6 +361,11 @@ void Http2Platform_CancelAll()
 
     dmAndroid::ThreadAttacher thread_attacher;
     JNIEnv* env = thread_attacher.GetEnv();
+
+    if (env == 0)
+    {
+        return;
+    }
 
     env->CallVoidMethod(g_Android.m_Http2, g_Android.m_CancelAll);
     CheckJavaException(env);
@@ -341,6 +396,11 @@ void Http2Platform_OnActivate(bool is_active)
 
     dmAndroid::ThreadAttacher thread_attacher;
     JNIEnv* env = thread_attacher.GetEnv();
+
+    if (env == 0)
+    {
+        return;
+    }
 
     env->CallVoidMethod(g_Android.m_Http2, g_Android.m_EvictIdle);
     CheckJavaException(env);

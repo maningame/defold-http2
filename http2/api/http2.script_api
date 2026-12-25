@@ -24,7 +24,7 @@
             fields status, response (or path), headers (lower case names), url, range_start,
             range_end, document_size, plus error and error_kind on failure, sent and protocol.
             error_kind is one of dns, connect, timeout, ssl, io, canceled, invalid_request, file, memory.
-            sent is false when the request never reached the network, so repeating it is safe.
+            sent is false only when no attempt of the request was sent, so repeating it is safe.
 
     - name: headers
       type: table
@@ -39,7 +39,7 @@
     - name: options
       type: table
       optional: true
-      desc: timeout (seconds, limit of the whole request, default network.http_timeout),
+      desc: timeout (seconds from the call, limit of the whole request, default network.http_timeout),
             path (save the body to this file for status 200), report_progress and proxy
             (handled by http.request), ignore_cache and chunked_transfer (ignored)
 

@@ -95,11 +95,13 @@ namespace dmMutex
 // ---- dmTime
 namespace dmTime
 {
-    inline uint64_t GetTime()
+    extern std::atomic<uint64_t> g_Offset; // test.advance(ms)
+    inline uint64_t GetMonotonicTime()
     {
         return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
+            std::chrono::steady_clock::now().time_since_epoch()).count() + g_Offset;
     }
+    inline uint64_t GetTime() { return GetMonotonicTime(); }
 }
 
 // ---- hashes

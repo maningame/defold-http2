@@ -22,7 +22,7 @@
 #endif
 
 // State of one request. Created on the main thread, then touched only on the
-// session's serial delegate queue, except m_IsTimedOut (under the delegate lock)
+// session's serial delegate queue
 @interface Http2Task : NSObject
 {
 @public
@@ -32,8 +32,9 @@
     NSHTTPURLResponse*    m_Response;
     NSString*             m_Protocol;
     NSError*              m_Error;
-    BOOL                  m_IsSent;
-    BOOL                  m_IsTimedOut;
+    // An attempt or a redirect before the last one went out
+    BOOL                  m_IsSentBefore;
+    BOOL                  m_IsLastSent;
     // The result goes out once both didCompleteWithError and
     // didFinishCollectingMetrics have run: Apple does not fix their order
     BOOL                  m_IsCompleted;
@@ -70,13 +71,8 @@ static NSURLSession*  g_Session = nil;
 static Http2Delegate* g_Delegate = nil;
 static NSTimeInterval g_IdleTimeout = 60.0;
 
-static const char* ErrorKind(NSError* error, BOOL is_timed_out)
+static const char* ErrorKind(NSError* error)
 {
-    if (is_timed_out)
-    {
-        return "timeout";
-    }
-
     if (![error.domain isEqualToString:NSURLErrorDomain])
     {
         return "io";
@@ -272,6 +268,24 @@ didReceiveResponse:(NSURLResponse*)response
     completionHandler(NSURLSessionResponseAllow);
 }
 
+// Redirects are followed as the system proposes. The server has answered the
+// request by now, whatever happens at the next address
+- (void)URLSession:(NSURLSession*)session
+              task:(NSURLSessionTask*)sessionTask
+willPerformHTTPRedirection:(NSHTTPURLResponse*)response
+        newRequest:(NSURLRequest*)request
+ completionHandler:(void (^)(NSURLRequest*))completionHandler
+{
+    Http2Task* task = [self taskFor:sessionTask];
+
+    if (task != nil)
+    {
+        task->m_IsSentBefore = YES;
+    }
+
+    completionHandler(request);
+}
+
 - (void)URLSession:(NSURLSession*)session dataTask:(NSURLSessionDataTask*)dataTask didReceiveData:(NSData*)data
 {
     Http2Task* task = [self taskFor:dataTask];
@@ -293,10 +307,8 @@ didReceiveResponse:(NSURLResponse*)response
 
     for (NSURLSessionTaskTransactionMetrics* transaction in metrics.transactionMetrics)
     {
-        if (transaction.requestStartDate != nil)
-        {
-            task->m_IsSent = YES;
-        }
+        task->m_IsSentBefore = task->m_IsSentBefore || task->m_IsLastSent;
+        task->m_IsLastSent = transaction.requestStartDate != nil;
 
         if (transaction.networkProtocolName != nil)
         {
@@ -349,14 +361,12 @@ didReceiveResponse:(NSURLResponse*)response
 - (void)finishTask:(NSUInteger)task_id
 {
     Http2Task* task = nil;
-    BOOL is_timed_out = NO;
 
     @synchronized(self)
     {
         NSNumber* key = [NSNumber numberWithUnsignedInteger:task_id];
         task = HTTP2_RETAIN([m_Tasks objectForKey:key]);
         [m_Tasks removeObjectForKey:key];
-        is_timed_out = task != nil && task->m_IsTimedOut;
     }
 
     if (task == nil)
@@ -373,12 +383,19 @@ didReceiveResponse:(NSURLResponse*)response
 
     if (error != nil)
     {
-        const char* kind = ErrorKind(error, is_timed_out);
-        bool is_unsent = strcmp(kind, "dns") == 0 || strcmp(kind, "connect") == 0 || strcmp(kind, "invalid_request") == 0;
+        const char* kind = ErrorKind(error);
+        // The last attempt died before there was a connection to send over
+        bool is_unconnected = strcmp(kind, "dns") == 0 || strcmp(kind, "connect") == 0 || strcmp(kind, "invalid_request") == 0;
 
-        result.m_Error = CopyNSString(is_timed_out ? @"timeout" : error.localizedDescription);
+        result.m_Error = CopyNSString(error.localizedDescription);
         result.m_ErrorKind = Http2_StrDup(kind);
-        result.m_Sent = !is_unsent && (task->m_IsSent || task->m_Task.countOfBytesSent > 0);
+        // "Not sent" needs evidence for the whole history of the request:
+        // without the metrics earlier attempts are unknown
+        result.m_Sent = !task->m_HasMetrics
+            || task->m_IsSentBefore
+            || response != nil
+            || task->m_Task.countOfBytesSent > 0
+            || (task->m_IsLastSent && !is_unconnected);
     }
     else if (response == nil)
     {
@@ -395,7 +412,7 @@ didReceiveResponse:(NSURLResponse*)response
         if (result.m_Body == 0)
         {
             result.m_Error = Http2_StrDup("Out of memory");
-            result.m_ErrorKind = Http2_StrDup("io");
+            result.m_ErrorKind = Http2_StrDup("memory");
         }
         else
         {
@@ -535,32 +552,41 @@ void Http2Platform_Request(const Http2PlatformRequest* request)
         [g_Delegate addTask:task];
         HTTP2_RELEASE(task);
 
-        if (request->m_TimeoutMs > 0)
-        {
-            NSUInteger task_id = data_task.taskIdentifier;
-
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)request->m_TimeoutMs * (int64_t)NSEC_PER_MSEC),
-                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                NSURLSessionDataTask* pending = nil;
-
-                @synchronized(g_Delegate)
-                {
-                    Http2Task* timed_out = [g_Delegate->m_Tasks objectForKey:[NSNumber numberWithUnsignedInteger:task_id]];
-
-                    if (timed_out != nil)
-                    {
-                        timed_out->m_IsTimedOut = YES;
-                        pending = HTTP2_RETAIN(timed_out->m_Task);
-                    }
-                }
-
-                [pending cancel];
-                HTTP2_RELEASE(pending);
-            });
-        }
-
         [data_task resume];
     }
+}
+
+// The metrics tell whether the request was sent, and they come to the delegate
+// together with the cancelation, so the delegate delivers the result
+Http2CancelResult Http2Platform_Cancel(uint64_t id)
+{
+    if (g_Delegate == nil)
+    {
+        return HTTP2_CANCEL_SENT;
+    }
+
+    @autoreleasepool
+    {
+        NSURLSessionTask* found = nil;
+
+        @synchronized(g_Delegate)
+        {
+            for (Http2Task* task in [g_Delegate->m_Tasks allValues])
+            {
+                if (task->m_Id == id)
+                {
+                    found = HTTP2_RETAIN(task->m_Task);
+                    break;
+                }
+            }
+        }
+
+        [found cancel];
+        HTTP2_RELEASE(found);
+    }
+
+    // A task that is gone has its result on the way as well
+    return HTTP2_CANCEL_PENDING;
 }
 
 void Http2Platform_CancelAll()

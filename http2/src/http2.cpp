@@ -222,9 +222,17 @@ static int Http2_Request(lua_State* L)
 
     // No lua errors past this point
 
+    double timeout_ms = timeout > 0.0 ? timeout * 1000.0 : 0.0;
+    uint32_t request_timeout_ms = timeout_ms > 4e9 ? 4000000000u : (uint32_t)(timeout_ms + 0.5);
+
+    if (timeout_ms > 0.0 && request_timeout_ms == 0)
+    {
+        request_timeout_ms = 1;
+    }
+
     char* path_copy = Http2_StrDup(path);
     char* label = g_Http2.m_IsLog ? MakeLabel(method, url) : 0;
-    uint64_t id = Http2_Queue_AddRequest(&g_Http2.m_Queue, callback, path_copy, label);
+    uint64_t id = Http2_Queue_AddRequest(&g_Http2.m_Queue, callback, path_copy, label, (uint64_t)request_timeout_ms * 1000);
 
     if (id == 0)
     {
@@ -261,8 +269,6 @@ static int Http2_Request(lua_State* L)
         }
     }
 
-    double timeout_ms = timeout > 0.0 ? timeout * 1000.0 : 0.0;
-
     Http2PlatformRequest request;
     memset(&request, 0, sizeof(request));
     request.m_Id = id;
@@ -274,12 +280,7 @@ static int Http2_Request(lua_State* L)
     request.m_HeadersLength = headers.Size();
     request.m_Body = body;
     request.m_BodyLength = (uint32_t)body_length;
-    request.m_TimeoutMs = timeout_ms > 4e9 ? 4000000000u : (uint32_t)(timeout_ms + 0.5);
-
-    if (timeout_ms > 0.0 && request.m_TimeoutMs == 0)
-    {
-        request.m_TimeoutMs = 1;
-    }
+    request.m_TimeoutMs = request_timeout_ms;
 
     Http2Platform_Request(&request);
 
@@ -443,9 +444,10 @@ static void PushResponse(lua_State* L, const Http2Delivery* delivery)
     lua_pushinteger(L, document_size);
     lua_setfield(L, -2, "document_size");
 
-    if (result->m_Error != 0)
+    // A failure whose text did not get memory is still a failure
+    if (result->m_Error != 0 || result->m_ErrorKind != 0)
     {
-        lua_pushstring(L, result->m_Error);
+        lua_pushstring(L, result->m_Error != 0 ? result->m_Error : result->m_ErrorKind);
         lua_setfield(L, -2, "error");
         lua_pushstring(L, result->m_ErrorKind != 0 ? result->m_ErrorKind : "io");
         lua_setfield(L, -2, "error_kind");
@@ -464,7 +466,7 @@ static void PushResponse(lua_State* L, const Http2Delivery* delivery)
 static void LogDelivery(const Http2Delivery* delivery)
 {
     const Http2Result* result = &delivery->m_Result;
-    double ms = (double)(dmTime::GetTime() - delivery->m_StartTime) / 1000.0;
+    double ms = (double)(dmTime::GetMonotonicTime() - delivery->m_StartTime) / 1000.0;
     const char* detail = result->m_Protocol;
 
     if (result->m_ErrorKind != 0)
@@ -719,8 +721,38 @@ static ExtensionResult FinalizeHttp2Ext(ExtensionParams* params)
     return EXTENSION_RESULT_OK;
 }
 
+// The limit of the whole request is enforced here and not by the platforms: a
+// request may wait in the queue of OkHttp or hang in DNS, where its own call
+// timeout does not work. No extra threads or timers are needed, and a result
+// that comes later finds its id gone
+static void ExpireRequests()
+{
+    dmArray<uint64_t> ids;
+    Http2_Queue_MarkExpired(&g_Http2.m_Queue, dmTime::GetMonotonicTime(), ids);
+
+    for (uint32_t i = 0; i != ids.Size(); ++i)
+    {
+        Http2CancelResult canceled = Http2Platform_Cancel(ids[i]);
+
+        if (canceled == HTTP2_CANCEL_PENDING)
+        {
+            continue;
+        }
+
+        // Becomes the failure the request was marked with
+        Http2Result result;
+        result.m_Sent = canceled == HTTP2_CANCEL_SENT;
+        Http2_DeliverResult(ids[i], &result);
+    }
+}
+
 static ExtensionResult OnUpdateHttp2Ext(ExtensionParams* params)
 {
+    if (g_Http2.m_IsNative)
+    {
+        ExpireRequests();
+    }
+
     Http2_Queue_Flush(&g_Http2.m_Queue, Http2_OnDelivery, 0);
 
     return EXTENSION_RESULT_OK;

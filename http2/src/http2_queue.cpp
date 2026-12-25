@@ -69,7 +69,7 @@ void Http2_Queue_Destroy(Http2Queue* queue, Http2DeliveryFn fn, void* ctx)
     }
 }
 
-uint64_t Http2_Queue_AddRequest(Http2Queue* queue, dmScript::LuaCallbackInfo* callback, char* path, char* label)
+uint64_t Http2_Queue_AddRequest(Http2Queue* queue, dmScript::LuaCallbackInfo* callback, char* path, char* label, uint64_t timeout_us)
 {
     if (queue->m_Mutex == 0)
     {
@@ -88,7 +88,9 @@ uint64_t Http2_Queue_AddRequest(Http2Queue* queue, dmScript::LuaCallbackInfo* ca
     request.m_Callback = callback;
     request.m_Path = path;
     request.m_Label = label;
-    request.m_StartTime = dmTime::GetTime();
+    request.m_StartTime = dmTime::GetMonotonicTime();
+    request.m_Deadline = timeout_us != 0 ? request.m_StartTime + timeout_us : 0;
+    request.m_AbortKind = 0;
 
     if (queue->m_Requests.Full())
     {
@@ -99,7 +101,51 @@ uint64_t Http2_Queue_AddRequest(Http2Queue* queue, dmScript::LuaCallbackInfo* ca
     return request.m_Id;
 }
 
-bool Http2_Queue_PushResult(Http2Queue* queue, uint64_t id, const Http2Result* result)
+void Http2_Queue_MarkExpired(Http2Queue* queue, uint64_t now, dmArray<uint64_t>& ids)
+{
+    if (queue->m_Mutex == 0)
+    {
+        return;
+    }
+
+    DM_MUTEX_SCOPED_LOCK(queue->m_Mutex);
+
+    for (uint32_t i = 0; i != queue->m_Requests.Size(); ++i)
+    {
+        Http2Request& request = queue->m_Requests[i];
+
+        if (request.m_Deadline == 0 || now < request.m_Deadline || request.m_AbortKind != 0)
+        {
+            continue;
+        }
+
+        request.m_AbortKind = "timeout";
+
+        if (ids.Full())
+        {
+            ids.OffsetCapacity(QUEUE_CAPACITY_STEP);
+        }
+        ids.Push(request.m_Id);
+    }
+}
+
+// The game was promised a timeout, so a response that made it in the last
+// moment is dropped too. What is known about sending is kept
+static void ToAborted(Http2Result* result, const char* kind)
+{
+    char* url = result->m_Url;
+    bool is_sent = result->m_Sent;
+
+    result->m_Url = 0;
+    Http2_FreeResult(result);
+
+    result->m_Url = url;
+    result->m_Error = Http2_StrDup(kind);
+    result->m_ErrorKind = Http2_StrDup(kind);
+    result->m_Sent = is_sent;
+}
+
+bool Http2_Queue_PushResult(Http2Queue* queue, uint64_t id, Http2Result* result)
 {
     if (queue->m_Mutex == 0)
     {
@@ -124,6 +170,11 @@ bool Http2_Queue_PushResult(Http2Queue* queue, uint64_t id, const Http2Result* r
 
     Http2Request request = queue->m_Requests[index];
     queue->m_Requests.EraseSwap(index);
+
+    if (request.m_AbortKind != 0)
+    {
+        ToAborted(result, request.m_AbortKind);
+    }
 
     Http2Delivery delivery;
     delivery.m_Callback = request.m_Callback;

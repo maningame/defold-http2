@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.0.3 — 2026-12-25
+
+- Android: a POST, or any method but GET, is no longer sent again when the server answers 503 with `Retry-After: 0`.
+  OkHttp did that by itself, `retryOnConnectionFailure(false)` does not cover it. The game gets the 503.
+- `options.timeout` counts from the call of `http2.request`. On Android it started only when the request left the
+  OkHttp queue: with every slot taken a POST with a 0.1 s limit was sent 0.9 s later and succeeded. A slow DNS lookup
+  held the timeout back as well. A request that timed out in the queue is not sent anymore.
+- iOS: `sent` is `true` when the request went out and only the redirect target failed with a DNS or connection error.
+  It was `false`, which allowed the game to repeat a POST the server had already seen.
+- Android: `error_kind = "memory"`, not `io`, when the Java heap cannot hold the response; iOS likewise.
+- Android: an error while the response is being converted, or an unexpected exception inside OkHttp, is a failure of
+  that request. The callback was lost and the exception left the OkHttp thread, which ends the app.
+- Android: every JNI call that may throw is checked before the next one; a request that got no memory comes as
+  `memory`, not `invalid_request`.
+- README: how redirects treat the method and the headers, what iOS may repeat by itself.
+- Tests: 27 Java and 26 native cases.
+- The iOS changes are built but have not been run yet.
+
 ## 2.0.2 — 2026-12-22
 
 - A response body that does not fit into the Lua memory no longer exits the app. The engine runs the extension update

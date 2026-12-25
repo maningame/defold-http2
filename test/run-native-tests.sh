@@ -21,9 +21,18 @@ run() { # run <binary name> <title> [flags]
     "$ROOT/http2/src/http2_queue.cpp" \
     -llua5.1-c++ -lpthread -o "$OUT/$name"
 
+  {
   echo "== $title"
   ASAN_OPTIONS=detect_leaks=1 "$OUT/$name" "$ROOT/test/native/test.lua"
+  } > "$OUT/$name.log" 2>&1
 }
 
-run http2_native_test "Defold 1.14.2"
-run http2_native_test_legacy "Defold 1.12.4-1.14.1" -DHTTP2_TEST_LEGACY
+# Both variants at once
+run http2_native_test "Defold 1.14.2" & CURRENT=$!
+run http2_native_test_legacy "Defold 1.12.4-1.14.1" -DHTTP2_TEST_LEGACY & LEGACY=$!
+
+STATUS=0
+wait $CURRENT || STATUS=1
+wait $LEGACY || STATUS=1
+cat "$OUT/http2_native_test.log" "$OUT/http2_native_test_legacy.log"
+exit $STATUS
